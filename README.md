@@ -32,7 +32,7 @@ To remove it: `claude plugin uninstall holdpane`.
 
 **Using the pane:** press `2` to Cancel, or click Proceed (or Tab to it and press Enter). Proceed has no hotkey on purpose, so a typed `1` can never run a command. No answer within the wait time (3 minutes by default, see [Settings](#settings)) refuses the command, and so does interrupting the turn (Esc).
 
-**Where the answer comes from:** In the terminal and in the desktop app Holdpane shows the pane (in a terminal narrower than 144 columns, a band above the prompt instead). A Remote Control session has no screen of its own, so Holdpane asks in Claude Code's own question dialog in the app, with Proceed and Cancel; in the test, Claude Code's usual permission question came first and Holdpane's followed. In `claude -p` there is nobody to ask, so the command is refused at once and the refusal says why.
+**Where the answer comes from:** In the terminal and in the desktop app Holdpane shows the pane (in a terminal narrower than 144 columns, a band above the prompt instead). A Remote Control session has no screen of its own, so Holdpane asks in Claude Code's own question dialog in the app, with Proceed and Cancel; in the test, Claude Code's usual permission question came first and Holdpane's followed. Without an answer within the wait time the command is refused; the question may stay in the app, and answering it later does nothing (tested: Proceed on such a question deleted nothing). In `claude -p` there is nobody to ask, so the command is refused at once and the refusal says why.
 
 ## Examples
 
@@ -120,12 +120,12 @@ The original is a good small example, written for macOS and Linux. This version:
 - **Finds its tools on Windows** instead of assuming them. It locates Git's `bash`, `find`, `du` and `sleep` through `git --exec-path`. On a normal Windows PATH, `find` is the Windows `find` and `bash` can be the WSL launcher, which would measure wrongly.
 - **Measures PowerShell natively** with `powershell.exe`. Paths travel as ASCII JSON on stdin, so umlauts survive and nothing in a path can run as code. Junctions and symbolic links are counted, not followed.
 - **Fails closed.** Every hook has a `.catch`: if the mod itself throws, the command is refused instead of slipping through, and the refusal names the cause and tells Claude to ask you. Command lines over 8000 characters (a setting) are held unread, and the line reader runs in bounded time on hostile input.
-- <a id="measuring-only-reads"></a>**Measuring only reads.** The measuring happens before you answer, even before the permission prompt. So it never runs a project's own tools (a migration status command loads your project's code) and it starts Git with `core.fsmonitor=false`. Network paths (`\\server\share`) are not touched.
+- <a id="measuring-only-reads"></a>**Measuring only reads.** The measuring happens before you answer. In `claude -p` it even runs before the permission check; in a Remote Control session the app's permission question came first in the test. So it never runs a project's own tools (a migration status command loads your project's code) and it starts Git with `core.fsmonitor=false`. Network paths (`\\server\share`) are not touched.
 - **Reads the command line properly.** It splits at `;`, `|`, `&&`, `||`, `&` and line breaks, but not inside quotes. Quotes in comments, heredocs and here-strings don't confuse it, and if a quote is left open it reads the line again without regard to quotes.
 
 ## Requirements
 
-- Claude Code with mods support (the original names 2.1.287 or later). Tested with **2.1.310**.
+- Claude Code with mods support (the original names 2.1.287 or later). Tested with **2.1.337** (0.3.4 with 2.1.310).
 - **Windows:** Git for Windows (it brings `bash`, `find`, `du`, `sleep`) and Windows PowerShell 5.1, which is part of Windows. Tested on Windows 11 with Git 2.55.
 - macOS and Linux: the Bash part is the original's and should work as before; this version has not been tested there. The PowerShell part uses `pwsh`.
 - No packages to install, no configuration.
@@ -145,7 +145,7 @@ Known limits:
 - A Git filter (`filter.<name>.clean`) from a changed `.git/config` could run code during `git status`. Claude Code protects `.git`, so this is theoretical.
 - `git` and `powershell.exe` are found through PATH, not by fixed paths.
 - Without a screen and without a question dialog (`claude -p`), every held command is refused at once, because nobody can be asked.
-- If a question in Remote Control goes unanswered for the wait time, Holdpane refuses the command, but the question may stay open in the app; answering it late does nothing.
+- If a question in Remote Control goes unanswered for the wait time, Holdpane refuses the command, but the question stays open in the app; answering it late does nothing (tested). Whether Claude Code can withdraw it is not known.
 - A `rm` or `Remove-Item` on a target that does not exist passes without a pane. If the target appears between the check and the run, it is deleted unasked.
 
 ## Support
