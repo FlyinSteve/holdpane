@@ -10,6 +10,13 @@
 // ui.render (Pane): draws the report. If the surface won't place the pane (a
 // narrow terminal), the same report is drawn in the AbovePrompt band instead.
 //
+// Where the answer comes from: a pane where a surface draws it (terminal, desktop
+// app). With no surface (Remote Control, `claude -p`) the host refuses a pane that
+// nobody could answer, so Holdpane asks in Claude Code's own question dialog
+// (`$.ui.ask`), which the Remote Control app shows; where that does not exist
+// either (`claude -p`) it refuses at once and says why. The wait time and the
+// longest command read are the two `userConfig` settings of plugin.json.
+//
 // Holding: a hook has 10 s of its own time, but time spent inside a `$` call is
 // free. So the hold loop waits on a short `$.process.run` of a sleep until a
 // button's onPress sets the decision. ($.clock.sleep would use up the budget.)
@@ -28,21 +35,30 @@
 
 const PANE_ID = "holdpane";
 const POLL_SECONDS = "0.25";
-const HOLD_LIMIT_MS = 10 * 60 * 1000;
 const STALE_SLACK_MS = 30 * 1000;
 const LIST_MAX = 10;
+// Two settings (plugin.json `userConfig`, shown in /config). The defaults and the
+// bounds live here as well, so a missing or odd value never leaves the hold
+// without a limit.
+const DEFAULT_HOLD_MINUTES = 3;
+const HOLD_MINUTES_RANGE = [0.5, 30];
 // Longer command lines are held without being read: the reading is where a
 // pathological input could cost time, and no real risky command is this long.
-const MAX_COMMAND = 8000;
+const DEFAULT_MAX_COMMAND = 8000;
+const MAX_COMMAND_RANGE = [1000, 100000];
 // git for the measuring: fsmonitor runs a program named in the repository's config.
 const GIT = ["git", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
 
 // The call being held, or null. One at a time: Bash calls in a turn run in order.
 let held = null;
+// The settings, set once when the module loads (see applySettings).
+let holdLimitMs = DEFAULT_HOLD_MINUTES * 60 * 1000;
+let maxCommand = DEFAULT_MAX_COMMAND;
 // Where bash, sleep and PowerShell live on this machine; looked up on first use.
 let tools = null;
 
-export function register(on) {
+export function register(on, options) {
+  applySettings(options);
   on("tool.call", { tool: "Bash" }, async ($, e, next) => hold($, e, next, "bash")).catch(($, e, next) => refuse(e, next));
   on("tool.call", { tool: "PowerShell" }, async ($, e, next) => hold($, e, next, "ps")).catch(($, e, next) => refuse(e, next));
   // Monitor runs a shell command too; which shell is not known here, so it is read as both.
@@ -65,7 +81,69 @@ export function register(on) {
 
 /** What the `.catch` answers when the hook itself failed: refuse, unless the command was already let through. */
 function refuse(e, next) {
-  return next.called ? next(e) : { deny: "Holdpane hit an error and did not run this command. Do not retry it unless the user asks you to." };
+  return next.called ? next(e) : { deny: "Holdpane hit an unexpected error before it could check this command, so it did not run it. This is a safety stop, not a judgement of the command. Tell the user what you wanted to run and let them decide; do not retry it unless they ask you to." };
+}
+
+/**
+ * Takes the two settings from the `options` the host hands to `register`: the values of
+ * the manifest's `userConfig` fields, defaults filled in. A missing or odd value is the
+ * default, and a value outside its bounds is moved to the nearest bound.
+ */
+function applySettings(options) {
+  const pick = (name, fallback, [low, high]) => {
+    const n = Number(options?.[name]);
+    return Number.isFinite(n) ? Math.min(high, Math.max(low, n)) : fallback;
+  };
+  holdLimitMs = Math.round(pick("holdMinutes", DEFAULT_HOLD_MINUTES, HOLD_MINUTES_RANGE) * 60 * 1000);
+  maxCommand = Math.round(pick("maxCommandChars", DEFAULT_MAX_COMMAND, MAX_COMMAND_RANGE));
+}
+
+/** "3 minutes", "30 seconds": the wait time as the refusal texts say it. */
+function waitText(ms) {
+  if (ms < 60000) {
+    return `${Math.round(ms / 1000)} seconds`;
+  }
+  const minutes = Math.round((ms / 60000) * 10) / 10;
+  return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+}
+
+/** A command line of one plain command: nothing on it can create a target before the command runs. */
+function isSingleCommand(text) {
+  return !/[;&|\r\n`(){}]/.test(text);
+}
+
+/** Targets only made of plain ASCII path characters: Git's bash re-reads other characters at start, so "not found" is not trustworthy for them. */
+const PLAIN_TARGET = /^[A-Za-z0-9_./\\:~*?@+,=%# -]+$/;
+
+/**
+ * Asks in Claude Code's own question dialog, where no pane can be shown (Remote
+ * Control: the app answers). Gives up after `limitMs`; the dialog may stay open
+ * after that, its late answer is then ignored. Never throws.
+ */
+async function askInstead($, mine, limitMs, signal) {
+  const cmd = mine.command.length > 240 ? `${mine.command.slice(0, 240)} …` : mine.command;
+  const note = mine.report.note ? ` ${String(mine.report.note).slice(0, 240)}` : "";
+  const question = `Holdpane held a command: it would ${mine.report.summary}.${note} Command: ${cmd} Run it?`;
+  let outcome = null;
+  $.ui.ask(question, ["Proceed", "Cancel"]).then(
+    (answer) => {
+      outcome = answer === "Proceed" ? "proceed" : "cancel"; // anything but Proceed, "Other" text included, refuses
+    },
+    () => {
+      outcome = "noask"; // no dialog in this session (claude -p), or it was dismissed
+    },
+  );
+  const startedAt = await $.clock.now();
+  while (outcome === null) {
+    if (signal.aborted) {
+      return "interrupted";
+    }
+    if ((await $.clock.now()) - startedAt > limitMs) {
+      return "timeout";
+    }
+    await pause($);
+  }
+  return outcome;
 }
 
 async function hold($, e, next, shell) {
@@ -74,26 +152,28 @@ async function hold($, e, next, shell) {
   if (risk === null) {
     return next(e);
   }
+  const limitMs = holdLimitMs;
   // One hold at a time. If another risky call is already held (a subagent's,
-  // say), wait until it is answered. `held` is claimed with no await between
-  // the check and the claim, so two waiting calls can't both get through.
+  // say), wait until it is answered, but no longer than the wait time. `held` is
+  // claimed with no await between the check and the claim, so two waiting calls
+  // can't both get through.
   let since = await $.clock.now();
   const waitStart = since;
   while (held !== null) {
     if (next.signal.aborted) {
       return { deny: "Holdpane held this command and did not run it: the turn was interrupted. Do not retry it unless the user asks you to." };
     }
-    if (since - held.since > HOLD_LIMIT_MS + STALE_SLACK_MS) {
+    if (since - held.since > held.limitMs + STALE_SLACK_MS) {
       held = null; // the call that claimed it is gone without releasing it
       break;
     }
-    if (since - waitStart > HOLD_LIMIT_MS) {
-      return { deny: "Holdpane did not run this command: another held command was not answered within 10 minutes. Do not retry it unless the user asks you to." };
+    if (since - waitStart > limitMs) {
+      return { deny: `Holdpane did not run this command: another held command is still waiting for the user's answer (waited ${waitText(limitMs)}). Tell the user that two commands are waiting; do not retry this one unless they ask you to.` };
     }
     await pause($);
     since = await $.clock.now();
   }
-  const mine = { command: String(e.command), risk, report: null, decision: null, where: "pane", since };
+  const mine = { command: String(e.command), risk, report: null, decision: null, where: "pane", since, limitMs, errorText: "" };
   held = mine;
 
   let opened = { isPlaced: false };
@@ -117,26 +197,45 @@ async function hold($, e, next, shell) {
       : await measure($, risk, cwd);
     summary = mine.report.summary;
 
-    opened = await $.ui.open({ id: PANE_ID, title: "Holdpane", focus: true, rows: paneRows(mine.report) });
-    if (!opened.isPlaced) {
-      mine.where = "band";
-    }
-    $.ui.invalidate("ui.render");
-
-    const startedAt = await $.clock.now();
-    mine.since = startedAt; // the 10 minutes run from here, so a waiting call must not take over before that
-    while (mine.decision === null) {
-      if (next.signal.aborted) {
-        mine.decision = "interrupted";
-        break;
+    if (mine.report.nothing === true && isSingleCommand(text)) {
+      // The target is not there and nothing earlier on the line can create it: nothing to lose, so no hold.
+      mine.decision = "pass";
+    } else {
+      // Where can the answer come from? A pane needs a surface that draws it (terminal,
+      // desktop app). With none (Remote Control, `claude -p`) the host refuses the pane,
+      // and the question goes to Claude Code's own dialog, which the app answers.
+      let ask = (await $.session.surfaces()).length === 0;
+      if (!ask) {
+        try {
+          opened = await $.ui.open({ id: PANE_ID, title: "Holdpane", focus: true, rows: paneRows(mine.report) });
+        } catch {
+          ask = true; // the host says nobody could answer a pane: ask in the dialog instead
+        }
       }
-      if ((await $.clock.now()) - startedAt > HOLD_LIMIT_MS) {
-        mine.decision = "timeout";
-        break;
+      mine.since = await $.clock.now(); // the wait time runs from here, so a waiting call must not take over before that
+      if (ask) {
+        mine.where = "ask";
+        mine.decision = await askInstead($, mine, limitMs, next.signal);
+      } else {
+        if (!opened.isPlaced) {
+          mine.where = "band";
+        }
+        $.ui.invalidate("ui.render");
+        while (mine.decision === null) {
+          if (next.signal.aborted) {
+            mine.decision = "interrupted";
+            break;
+          }
+          if ((await $.clock.now()) - mine.since > limitMs) {
+            mine.decision = "timeout";
+            break;
+          }
+          await pause($);
+        }
       }
-      await pause($);
     }
-  } catch {
+  } catch (error) {
+    mine.errorText = String(error?.message ?? error).slice(0, 200);
     mine.decision = "error"; // anything unexpected refuses the command
   } finally {
     decision = mine.decision;
@@ -145,10 +244,12 @@ async function hold($, e, next, shell) {
     // unseen and could appear later, so it is closed too. If the hold was taken
     // over as stale, the pane belongs to the new holder and is left alone.
     if (held === mine) {
-      try {
-        await $.ui.close({ id: PANE_ID });
-      } catch {
-        // the pane is already gone
+      if (mine.where !== "ask") {
+        try {
+          await $.ui.close({ id: PANE_ID });
+        } catch {
+          // the pane is already gone
+        }
       }
       if (held === mine) {
         held = null;
@@ -161,18 +262,24 @@ async function hold($, e, next, shell) {
     }
   }
 
+  if (decision === "pass") {
+    return next(e);
+  }
   if (decision === "proceed") {
     $.ui.toast("Holdpane: running it");
     return next(e);
   }
   const why = {
     cancel: "the user pressed Cancel",
-    timeout: "no answer within 10 minutes",
+    timeout: `no answer within ${waitText(limitMs)}`,
     interrupted: "the turn was interrupted",
-    error: "Holdpane hit an error while holding it",
+    error: `Holdpane hit an error while holding it${mine.errorText === "" ? "" : ` (${mine.errorText})`}`,
+    noask: "the user can't be asked here (this session has no screen and no question dialog, for example claude -p) or the question was dismissed",
   }[decision] ?? "no answer was recorded";
+  // After an error or when nobody can be asked, the command was not judged: say so, and who decides.
+  const hint = decision === "error" || decision === "noask" ? " This is a safety stop, not a judgement of the command. Tell the user what you wanted to run and let them decide." : "";
   return {
-    deny: `Holdpane held this command and did not run it: ${why}. It would have: ${summary}. Do not retry it unless the user asks you to.`,
+    deny: `Holdpane held this command and did not run it: ${why}. It would have: ${summary}.${hint} Do not retry it unless the user asks you to.`,
   };
 }
 
@@ -415,8 +522,8 @@ function joinDir(dir, arg) {
 
 /** The first risky segment of a shell command, or null. `shell` is "bash" or "ps". */
 function classify(command, shell, startDir) {
-  if (command.length > MAX_COMMAND) {
-    return opaque(shell, "a very long command", `The command line has ${command.length} characters. Commands over ${MAX_COMMAND} are held without being read, so I can't tell what this does.`, startDir);
+  if (command.length > maxCommand) {
+    return opaque(shell, "a very long command", `The command line has ${command.length} characters. Commands over ${maxCommand} are held without being read, so I can't tell what this does. (The limit is the setting maxCommandChars.)`, startDir);
   }
   // PowerShell reads en and em dashes as a hyphen in front of a parameter.
   const text = shell === "ps" ? command.replace(/[–—―]/g, "-") : command;
@@ -1048,7 +1155,8 @@ async function measureRm($, risk, cwd) {
   const [head, ...rest] = run.stdout.split("\n").filter((l) => l !== "");
   const [files, bytes, found] = (head ?? "0 0 0").split(" ").map(Number);
   if (!found) {
-    return { summary: `delete nothing: no file matches ${risk.targets.join(" ")}`, lines: [], note: "The paths don't exist, so rm has nothing to remove." };
+    // Only for plain ASCII paths: Git's bash re-reads other characters at start, so "not found" is not certain for them.
+    return { summary: `delete nothing: no file matches ${risk.targets.join(" ")}`, lines: [], note: "The paths don't exist, so rm has nothing to remove.", nothing: risk.targets.every((t) => PLAIN_TARGET.test(t)) };
   }
   if (!files) {
     return { summary: `delete ${found} ${found === 1 ? "path" : "paths"} with no files in ${found === 1 ? "it" : "them"}`, lines: [], note: `Paths: ${risk.targets.join(" ")}` };
@@ -1104,7 +1212,7 @@ async function measureRmPs($, risk, cwd) {
     links ? `${links} junction or symbolic link folder${links === 1 ? "" : "s"} not followed.` : "",
   ].filter((s) => s !== "").join(" ");
   if (!found) {
-    return { summary: `delete nothing: no file matches ${paths.join(" ")}`, lines: [], note: "The paths don't exist, so there is nothing to remove." };
+    return { summary: `delete nothing: no file matches ${paths.join(" ")}`, lines: [], note: "The paths don't exist, so there is nothing to remove.", nothing: true };
   }
   if (!files) {
     return { summary: `delete ${found} ${found === 1 ? "path" : "paths"} with no files in ${found === 1 ? "it" : "them"}`, lines: [], note: `Paths: ${paths.join(" ")}. ${extra}`.trim() };

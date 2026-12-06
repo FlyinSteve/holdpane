@@ -30,7 +30,9 @@ To remove it: `claude plugin uninstall holdpane`.
 
 **Try it:** see [Examples](#examples).
 
-**Using the pane:** press `2` to Cancel, or click Proceed (or Tab to it and press Enter). Proceed has no hotkey on purpose, so a typed `1` can never run a command. No answer within 10 minutes refuses the command, and so does interrupting the turn (Esc).
+**Using the pane:** press `2` to Cancel, or click Proceed (or Tab to it and press Enter). Proceed has no hotkey on purpose, so a typed `1` can never run a command. No answer within the wait time (3 minutes by default, see [Settings](#settings)) refuses the command, and so does interrupting the turn (Esc).
+
+**Where the answer comes from:** In the terminal and in the desktop app Holdpane shows the pane (in a terminal narrower than 144 columns, a band above the prompt instead). A Remote Control session has no screen of its own, so Holdpane asks in Claude Code's own question dialog in the app, with Proceed and Cancel; in the test, Claude Code's usual permission question came first and Holdpane's followed. In `claude -p` there is nobody to ask, so the command is refused at once and the refusal says why.
 
 ## Examples
 
@@ -50,9 +52,11 @@ Press `2` to Cancel in each case, and check that Claude reports the refusal.
 | Bash | `rm -r`, `rm -f`, `xargs rm -rf`, `bash -c '...'`, `powershell -Command`, `cmd /c rd /s`, anything after a single `&` |
 | PowerShell | `Remove-Item` (also `rm`, `ri`, `del`, `rd`, `erase`) with `-Recurse` or `-Force`, abbreviated (`-r -fo`) or across lines with backticks, `$x = ...`, `[void](...)`, `Start-Process git -ArgumentList ...`, `cmd /c rd /s/q`, `powershell -Command` |
 | Monitor | the command, read as Bash and as PowerShell |
-| all | command lines over 8000 characters, `-EncodedCommand` and `Remove-Item @splat` are held without being read |
+| all | command lines over 8000 characters (setting `maxCommandChars`), `-EncodedCommand` and `Remove-Item @splat` are held without being read |
 
 Every other command runs as normal. If a `cd`, `pushd`, `Set-Location` or `git -C` comes first on the line, Holdpane measures in that folder.
+
+A `rm` or `Remove-Item` whose target does not exist runs without a pane, but only when it is the only command on the line, so that nothing earlier on the line can create the target. Paths with variables or expressions, network paths and (in Bash) paths with anything but plain ASCII characters are still held.
 
 ## What the pane shows
 
@@ -64,6 +68,17 @@ Every other command runs as normal. If a `cd`, `pushd`, `Set-Location` or `git -
 | `git push --force` | the commits on the remote branch that your branch doesn't have (from your last fetch) |
 | migrations | the tool's own status command to check by hand (see [below](#measuring-only-reads)) |
 | anything it cannot measure | an honest note instead of a guess: variables, `( )` expressions, `%VAR%`, network paths and `del /s` are reported as *not measurable*, never as "deletes nothing" |
+
+## Settings
+
+Two settings, set in `/config` (or with `claude plugin configure holdpane`):
+
+| Setting | Default | Range | What it does |
+|---|---|---|---|
+| `holdMinutes` | 3 | 0.5 to 30 | How long Holdpane waits for your Proceed or Cancel before it refuses the command. A second risky command that has to wait behind a held one is refused after the same time. |
+| `maxCommandChars` | 8000 | 1000 to 100000 | Command lines longer than this are held without being read. |
+
+Holdpane reads them when the mod loads. A value outside the range is moved to the nearest limit.
 
 ## What it runs and what it sends
 
@@ -89,10 +104,12 @@ It never runs a project's own tools (a migration status command loads your proje
 - The command text of Bash, PowerShell and Monitor tool calls, to decide whether to hold them. It does not read the rest of the conversation.
 - The session folder, and the names and sizes of the files the held command would delete or change.
 - One environment variable, `OS`, to tell Windows from macOS and Linux (function `findTools`). No tokens, keys, passwords or other credentials.
+- Its two settings (`holdMinutes`, `maxCommandChars`), which Claude Code hands to the mod when it loads.
 
 ### What leaves Holdpane
 
 - The pane on your screen, and a toast when you press Proceed.
+- In a Remote Control session, a question in Claude Code's own dialog: what the command would do, its first 240 characters, Proceed and Cancel. Claude Code carries it to the app connected to that session; Holdpane opens no connection of its own.
 - When it refuses a command, a short text that Claude Code hands to Claude like any tool result, for example: *"Holdpane held this command and did not run it: the user pressed Cancel. It would have: delete 5 files (about 402 B). Do not retry it unless the user asks you to."* It holds the reason and what the command would have done. Nothing else is sent anywhere, and nothing is stored.
 
 ## What is different from the original
@@ -102,7 +119,7 @@ The original is a good small example, written for macOS and Linux. This version:
 - **Hooks PowerShell and Monitor too**, and reads PowerShell syntax: parameter abbreviations, `-Recurse:$false`, `-WhatIf`, backtick line continuation, script blocks like `try{...}`, comments, here-strings, `Start-Process`, nested `powershell -Command` and `cmd /c`.
 - **Finds its tools on Windows** instead of assuming them. It locates Git's `bash`, `find`, `du` and `sleep` through `git --exec-path`. On a normal Windows PATH, `find` is the Windows `find` and `bash` can be the WSL launcher, which would measure wrongly.
 - **Measures PowerShell natively** with `powershell.exe`. Paths travel as ASCII JSON on stdin, so umlauts survive and nothing in a path can run as code. Junctions and symbolic links are counted, not followed.
-- **Fails closed.** Every hook has a `.catch`: if the mod itself throws, the command is refused instead of slipping through. Command lines over 8000 characters are held unread, and the line reader runs in bounded time on hostile input.
+- **Fails closed.** Every hook has a `.catch`: if the mod itself throws, the command is refused instead of slipping through, and the refusal names the cause and tells Claude to ask you. Command lines over 8000 characters (a setting) are held unread, and the line reader runs in bounded time on hostile input.
 - <a id="measuring-only-reads"></a>**Measuring only reads.** The measuring happens before you answer, even before the permission prompt. So it never runs a project's own tools (a migration status command loads your project's code) and it starts Git with `core.fsmonitor=false`. Network paths (`\\server\share`) are not touched.
 - **Reads the command line properly.** It splits at `;`, `|`, `&&`, `||`, `&` and line breaks, but not inside quotes. Quotes in comments, heredocs and here-strings don't confuse it, and if a quote is left open it reads the line again without regard to quotes.
 
@@ -127,11 +144,15 @@ Known limits:
 - Git Bash re-parses arguments at start, so a Bash path with `'` or `{}` may be reported as "not found". The command is still held.
 - A Git filter (`filter.<name>.clean`) from a changed `.git/config` could run code during `git status`. Claude Code protects `.git`, so this is theoretical.
 - `git` and `powershell.exe` are found through PATH, not by fixed paths.
-- Without a user interface (`claude -p`), a held command waits the full 10 minutes.
+- Without a screen and without a question dialog (`claude -p`), every held command is refused at once, because nobody can be asked.
+- If a question in Remote Control goes unanswered for the wait time, Holdpane refuses the command, but the question may stay open in the app; answering it late does nothing.
+- A `rm` or `Remove-Item` on a target that does not exist passes without a pane. If the target appears between the check and the run, it is deleted unasked.
 
 ## Support
 
 Questions, bugs, and commands that should have been held: [open an issue](https://github.com/FlyinSteve/holdpane/issues). Security problems: see [SECURITY.md](SECURITY.md). To help, see [CONTRIBUTING.md](CONTRIBUTING.md); changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+If Holdpane has stopped a command you were glad not to run, a star on GitHub helps other people find it.
 
 ## Deutsch (Kurzfassung)
 
@@ -142,6 +163,10 @@ Gegenüber dem Original (macOS/Linux) funktioniert es mit **Bash und PowerShell 
 Installation im Claude-Code-Terminal: `/plugin install holdpane --marketplace FlyinSteve/holdpane`
 
 Es startet nur `git`, `bash`, `find`, `du`, `sleep` und `powershell.exe`, und nur zum Lesen. Es baut keine Netzverbindung auf, hat keine Telemetrie, liest keine Zugangsdaten (nur die Umgebungsvariable `OS`, um Windows zu erkennen) und speichert nichts. Lehnt es einen Befehl ab, bekommt Claude wie bei jedem Tool-Ergebnis einen kurzen Text mit dem Grund und dem, was der Befehl getan hätte. Es ist ein Sicherheitsnetz, kein Berechtigungssystem: Harte Sperren gehören in die Permission-Regeln. Die Grenzen stehen oben unter *Known limits*.
+
+Ohne Bildschirm fragt Holdpane nach: In einer Remote-Control-Sitzung stellt es die Frage im Fragedialog von Claude Code in der App, bei `claude -p` lehnt es sofort ab und nennt den Grund. Die Wartezeit beträgt 3 Minuten und lässt sich einstellen (`holdMinutes` in `/config`), ebenso die Länge, ab der eine Befehlszeile ungelesen angehalten wird (`maxCommandChars`). Ein `rm` auf ein Ziel, das nicht existiert, läuft ohne Pane durch.
+
+Hat Holdpane dir einen Befehl erspart, hilft ein Stern auf GitHub anderen, es zu finden.
 
 ## License and credits
 

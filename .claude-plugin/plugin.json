@@ -1,7 +1,7 @@
 {
   "name": "holdpane",
   "displayName": "Holdpane",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Holds risky Bash and PowerShell commands (rm -rf, Remove-Item -Recurse, git reset --hard, git clean, force push, migrations) and shows what they would change, with Proceed and Cancel buttons. A safety net, not a permission system. Windows-ready; based on Blast Radius.",
   "author": {
     "name": "FlyinSteve"
@@ -15,5 +15,23 @@
     "git",
     "powershell",
     "windows"
-  ]
+  ],
+  "userConfig": {
+    "holdMinutes": {
+      "type": "number",
+      "title": "Wait time (minutes)",
+      "description": "How long Holdpane waits for your Proceed or Cancel before it refuses the command. Default 3, from 0.5 to 30.",
+      "default": 3,
+      "min": 0.5,
+      "max": 30
+    },
+    "maxCommandChars": {
+      "type": "number",
+      "title": "Longest command read (characters)",
+      "description": "Command lines longer than this are held without being read. Default 8000, from 1000 to 100000.",
+      "default": 8000,
+      "min": 1000,
+      "max": 100000
+    }
+  }
 }
