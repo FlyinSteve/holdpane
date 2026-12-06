@@ -41,7 +41,9 @@ const LIST_MAX = 10;
 // bounds live here as well, so a missing or odd value never leaves the hold
 // without a limit.
 const DEFAULT_HOLD_MINUTES = 3;
-const HOLD_MINUTES_RANGE = [0.5, 30];
+// At most 15: Claude Code lets a hook spend 20 minutes in `$` calls on tool.call, and the pane
+// waits in `$.process.run` pauses, so a longer wait could not be kept.
+const HOLD_MINUTES_RANGE = [0.5, 15];
 // Longer command lines are held without being read: the reading is where a
 // pathological input could cost time, and no real risky command is this long. The upper
 // bound is what the reading does in a safe time: some patterns on a hostile line cost time

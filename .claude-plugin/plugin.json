@@ -20,10 +20,10 @@
     "holdMinutes": {
       "type": "number",
       "title": "Wait time (minutes)",
-      "description": "How long Holdpane waits for your Proceed or Cancel before it refuses the command. Default 3, from 0.5 to 30.",
+      "description": "How long Holdpane waits for your Proceed or Cancel before it refuses the command. Default 3, from 0.5 to 15 (Claude Code limits a hook to 20 minutes of work on a tool call).",
       "default": 3,
       "min": 0.5,
-      "max": 30
+      "max": 15
     },
     "maxCommandChars": {
       "type": "number",

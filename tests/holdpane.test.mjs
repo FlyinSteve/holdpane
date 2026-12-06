@@ -432,9 +432,9 @@ async function isRead(value, n) {
 
 test("settings: only a number counts; a number outside the bounds is moved to the nearest bound", async () => {
   const cases = [
-    [undefined, 3], [3, 3], [0.5, 0.5], [1, 1], [30, 30], [12.5, 12.5],
-    [0.1, 0.5], [0, 0.5], [-1, 0.5], [31, 30], [1e9, 30],
-    [Infinity, 30], [-Infinity, 0.5],
+    [undefined, 3], [3, 3], [0.5, 0.5], [1, 1], [15, 15], [12.5, 12.5],
+    [0.1, 0.5], [0, 0.5], [-1, 0.5], [16, 15], [30, 15], [1e9, 15],
+    [Infinity, 15], [-Infinity, 0.5],
     [NaN, 3], [null, 3], ["", 3], ["  ", 3], [false, 3], [true, 3], [[], 3], [[7], 3], ["5", 3], ["abc", 3], [{}, 3],
   ];
   for (const [value, minutes] of cases) {

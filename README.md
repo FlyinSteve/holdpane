@@ -75,7 +75,7 @@ Two settings, set in `/config` (or with `claude plugin configure holdpane`):
 
 | Setting | Default | Range | What it does |
 |---|---|---|---|
-| `holdMinutes` | 3 | 0.5 to 30 | How long Holdpane waits for your Proceed or Cancel before it refuses the command. A second risky command that has to wait behind a held one is refused after the same time. |
+| `holdMinutes` | 3 | 0.5 to 15 | How long Holdpane waits for your Proceed or Cancel before it refuses the command. A second risky command that has to wait behind a held one is refused after the same time. The upper limit is 15 because Claude Code allows a hook only 20 minutes of work on a tool call, and the pane's waiting counts toward that. |
 | `maxCommandChars` | 8000 | 1000 to 16000 | Command lines longer than this are held without being read. The upper limit keeps the reading of a hostile line short. |
 
 Holdpane reads them when the mod loads. Only a number counts: anything else (empty, text, yes/no) is the default. A number outside the range is moved to the nearest limit.
