@@ -412,3 +412,123 @@ test("interrupt: a turn interrupted while the question waits stops the wait", as
   assert.equal(r.ran, false);
   assert.match(r.deny, /interrupted/);
 });
+
+// ---- Settings ------------------------------------------------------------------------------------
+
+/** How long Holdpane waits with this setting: the wait time of a held command that nobody answers, in minutes. */
+async function waitedMinutes(value) {
+  const options = value === undefined ? {} : { holdMinutes: value };
+  const host = await setup(MODULE, options, { surfaces: ["terminal"], exists: new Set(["src"]) });
+  const r = await callTool(host, "Bash", "rm -rf src");
+  assert.equal(r.ran, false);
+  return Math.round(((host.now - host.opened[0].at) / 60000) * 100) / 100;
+}
+
+/** Whether a harmless line of `n` characters is read (passes) or held unread with this setting. */
+async function isRead(value, n) {
+  const options = value === undefined ? {} : { maxCommandChars: value };
+  return (await outcome("Bash", "1".repeat(n), { options })).how === "pass";
+}
+
+test("settings: only a number counts; a number outside the bounds is moved to the nearest bound", async () => {
+  const cases = [
+    [undefined, 3], [3, 3], [0.5, 0.5], [1, 1], [30, 30], [12.5, 12.5],
+    [0.1, 0.5], [0, 0.5], [-1, 0.5], [31, 30], [1e9, 30],
+    [Infinity, 30], [-Infinity, 0.5],
+    [NaN, 3], [null, 3], ["", 3], ["  ", 3], [false, 3], [true, 3], [[], 3], [[7], 3], ["5", 3], ["abc", 3], [{}, 3],
+  ];
+  for (const [value, minutes] of cases) {
+    assert.equal(await waitedMinutes(value), minutes, `holdMinutes ${JSON.stringify(value)}`);
+  }
+  const lengths = [
+    [undefined, 8000], [8000, 8000], [1000, 1000], [5000, 5000], [16000, 16000], [1234.6, 1235],
+    [0, 1000], [999, 1000], [-5, 1000], [16001, 16000], [100000, 16000], [1e9, 16000],
+    [Infinity, 16000], [-Infinity, 1000],
+    [NaN, 8000], [null, 8000], ["", 8000], [false, 8000], [true, 8000], [[], 8000], ["5000", 8000], ["abc", 8000],
+  ];
+  for (const [value, chars] of lengths) {
+    assert.ok(await isRead(value, chars), `maxCommandChars ${JSON.stringify(value)}: ${chars} characters should be read`);
+    assert.ok(!(await isRead(value, chars + 1)), `maxCommandChars ${JSON.stringify(value)}: ${chars + 1} characters should be held unread`);
+  }
+});
+
+// ---- The question dialog ---------------------------------------------------------------------------
+
+test("question: Cancel comes first, the chip says Holdpane, and only the exact Proceed choice runs the command", async () => {
+  for (const [answer, ran] of [["Cancel", false], ["Proceed", false], ["proceed", false], ["yes", false], ["Proceed,Cancel", false], ["", false], ["USE_LABEL", true]]) {
+    const overrides = { surfaces: [], exists: new Set(["src"]), askImpl: (q, options) => Promise.resolve(answer === "USE_LABEL" ? options.options.find((o) => /proceed/i.test(o)) : answer) };
+    const host = await setup(MODULE, {}, overrides);
+    const r = await callTool(host, "Bash", "rm -rf src");
+    const { options } = host.asked[0];
+    assert.equal(options.options[0], "Cancel");
+    assert.ok(/^Proceed/.test(options.options[1]) && options.options[1] !== "Proceed", `the Proceed label must not be the plain word that a person can type: ${options.options[1]}`);
+    assert.equal(options.header, "Holdpane");
+    assert.equal(r.ran, ran, `answer ${JSON.stringify(answer)}`);
+  }
+});
+
+test("question: the text is short, ends in a question mark and sets the command apart", async () => {
+  // A long summary (6000 characters of targets) and a long command must not make a long question.
+  const command = `rm -rf ${"a ".repeat(2900)}b*`;
+  const host = await setup(MODULE, {}, { surfaces: [] });
+  await callTool(host, "Bash", command);
+  const { question } = host.asked[0];
+  assert.ok(question.length <= 1000, `question has ${question.length} characters`);
+  assert.match(question, /\n\nCommand:\n.+\n\nRun it\?$/s);
+  assert.match(question, / …/); // cut, and says so
+  // A short command keeps its whole text.
+  const short = await setup(MODULE, {}, { surfaces: [], exists: new Set(["src"]) });
+  await callTool(short, "Bash", "rm -rf src");
+  assert.match(short.asked[0].question, /Command:\nrm -rf src\n\nRun it\?$/);
+});
+
+test("question: where the pane cannot be shown, Holdpane asks instead (and does not leave a pane behind)", async () => {
+  // 1. the host refuses the pane
+  {
+    const host = await setup(MODULE, {}, { surfaces: ["terminal"], exists: new Set(["src"]), openImpl: async () => { throw new Error("nobody could answer the pane"); } });
+    const r = await callTool(host, "Bash", "rm -rf src");
+    assert.equal(r.ran, false);
+    assert.equal(host.asked.length, 1);
+    assert.equal(host.closed.length, 0, "no pane was opened, so none is closed");
+    assert.ok(host.debug.some((d) => /pane could not be opened.*nobody could answer/.test(d.text) && d.options.to === "debug"), JSON.stringify(host.debug));
+  }
+  // 2. the pane is not placed and no terminal can show the band: ask, and close the pane
+  for (const surfaces of [["desktop"], ["mobile"], ["vscode", "mobile"]]) {
+    const host = await setup(MODULE, {}, { surfaces, exists: new Set(["src"]), openImpl: async () => ({ isPlaced: false, reason: "no surface places panes" }) });
+    const r = await callTool(host, "Bash", "rm -rf src");
+    assert.equal(r.ran, false);
+    assert.equal(host.asked.length, 1, `surfaces ${surfaces}`);
+    assert.equal(host.closed.length, 1, "the unplaced pane is closed");
+    assert.ok(host.debug.some((d) => /not placed \(no surface places panes\)/.test(d.text)));
+  }
+  // 3. the pane is not placed but a terminal draws the band: no question, the band waits
+  {
+    const host = await setup(MODULE, SHORT, { surfaces: ["terminal", "mobile"], exists: new Set(["src"]), openImpl: async () => ({ isPlaced: false, reason: "narrow" }) });
+    const r = await callTool(host, "Bash", "rm -rf src");
+    assert.equal(r.ran, false);
+    assert.equal(host.asked.length, 0);
+    assert.equal(host.closed.length, 1);
+  }
+});
+
+test("question: a pane is closed only if it was opened", async () => {
+  for (const [tool, command] of [["Bash", "rm -rf nothere"], ["PowerShell", "Remove-Item -Recurse -Force nothere"]]) {
+    const r = await outcome(tool, command, { overrides: { surfaces: ["terminal"] } });
+    assert.equal(r.how, "pass");
+    assert.equal(r.host.closed.length, 0, `${tool}: ui.close after a pass`);
+  }
+  const asked = await setup(MODULE, {}, { surfaces: [], exists: new Set(["src"]) });
+  await callTool(asked, "Bash", "rm -rf src");
+  assert.equal(asked.closed.length, 0, "a question has no pane to close");
+});
+
+test("errors: a hook that fails refuses in its place, with a text that does not claim when it failed", async () => {
+  const host = await setup(MODULE, {}, { surfaces: [] });
+  host.$.clock.now = async () => {
+    throw new Error("clock broke");
+  };
+  const r = await callTool(host, "Bash", "rm -rf src");
+  assert.equal(r.ran, false);
+  assert.match(r.deny, /unexpected error/);
+  assert.doesNotMatch(r.deny, /before it could check/);
+});

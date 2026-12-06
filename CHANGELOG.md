@@ -4,9 +4,10 @@
 
 - **No more silent waiting.** Without a screen to show the pane on (Remote Control, `claude -p`) Holdpane no longer ends in "hit an error". In Remote Control it asks in Claude Code's own question dialog in the app (Proceed or Cancel); where there is no such dialog (`claude -p`) it refuses at once and says why.
 - **Shorter, adjustable wait.** The wait for your answer is now 3 minutes instead of 10, and a setting (`holdMinutes`, 0.5 to 30) changes it. A second risky command that has to wait behind a held one is refused after the same time and told why.
-- **Fewer needless holds.** `rm` and `Remove-Item` whose target does not exist run without a pane, when it is the only command on the line. The length above which a command line is held unread is a setting too (`maxCommandChars`, default 8000).
-- **Clear refusals.** Every refusal text now names the reason (including the cause of an internal error) and tells Claude to ask you instead of retrying. Errors in Holdpane itself still refuse the command.
-- Settings sit in `plugin.json` (`userConfig`) and show up in `/config`; they are read when the mod loads.
+- **Fewer needless holds.** `rm` and `Remove-Item` whose targets do not exist run without a pane, when the line is just that command written plainly (no quotes, backslashes, wildcards, redirects or nesting) and the measuring finished cleanly. One check decides this; every other case is held. The length above which a command line is held unread is a setting too (`maxCommandChars`, default 8000, at most 16000: a hostile longer line would cost seconds of reading).
+- **Clear refusals.** Every refusal text now says why (the cause of an internal error where Holdpane knows it) and tells Claude to ask you instead of retrying. Errors in Holdpane itself still refuse the command.
+- **An answer counts only in time.** The wait has one fixed deadline; an answer that arrives after it, or after the turn was interrupted, no longer runs the command. The question dialog lists Cancel first, shortens its text and accepts only the exact Proceed choice, never typed text. Where the screens that are attached place no panes, Holdpane asks in the dialog instead of waiting unseen.
+- Settings sit in `plugin.json` (`userConfig`) and show up in `/config`; they are read when the mod loads, and only a number counts.
 
 ## 0.3.4
 

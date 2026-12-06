@@ -84,21 +84,32 @@ export function register(on, options) {
 
 /** What the `.catch` answers when the hook itself failed: refuse, unless the command was already let through. */
 function refuse(e, next) {
-  return next.called ? next(e) : { deny: "Holdpane hit an unexpected error before it could check this command, so it did not run it. This is a safety stop, not a judgement of the command. Tell the user what you wanted to run and let them decide; do not retry it unless they ask you to." };
+  return next.called ? next(e) : { deny: "Holdpane hit an unexpected error, so it did not run this command. This is a safety stop, not a judgement of the command. Tell the user what you wanted to run and let them decide; do not retry it unless they ask you to." };
 }
 
 /**
  * Takes the two settings from the `options` the host hands to `register`: the values of
- * the manifest's `userConfig` fields, defaults filled in. A missing or odd value is the
- * default, and a value outside its bounds is moved to the nearest bound.
+ * the manifest's `userConfig` fields, defaults filled in. Only a number counts: anything else
+ * (a missing value, null, an empty string, a boolean, text) is the default, so that a stray
+ * value never becomes the lowest bound. A number outside its bounds, infinity included, is
+ * moved to the nearest bound.
  */
 function applySettings(options) {
   const pick = (name, fallback, [low, high]) => {
-    const n = Number(options?.[name]);
-    return Number.isFinite(n) ? Math.min(high, Math.max(low, n)) : fallback;
+    const n = options?.[name];
+    return typeof n === "number" && !Number.isNaN(n) ? Math.min(high, Math.max(low, n)) : fallback;
   };
   holdLimitMs = Math.round(pick("holdMinutes", DEFAULT_HOLD_MINUTES, HOLD_MINUTES_RANGE) * 60 * 1000);
   maxCommand = Math.round(pick("maxCommandChars", DEFAULT_MAX_COMMAND, MAX_COMMAND_RANGE));
+}
+
+/** A line for the debug log only: where Holdpane chose another way, and why. Never throws. */
+function debugLog($, text) {
+  try {
+    $.ui.log(`Holdpane: ${text}`, { to: "debug" });
+  } catch {
+    // no log to write to
+  }
 }
 
 /** "3 minutes", "30 seconds": the wait time as the refusal texts say it. */
@@ -172,19 +183,37 @@ function canPass(text, shell, risk, report) {
   return targets.length > 0 && targets.length === measured.length && targets.every((t, i) => t === measured[i]);
 }
 
+// The two choices of the question dialog. Cancel comes first, so that a first or default pick
+// never runs the command. The Proceed label is longer than the word on purpose: the dialog
+// hands back typed "Other" text in the same way as a chosen label, and typing just "Proceed"
+// (or "yes", "ok", "go") must not count as consent.
+const ASK_CANCEL = "Cancel";
+const ASK_PROCEED = "Proceed (run it)";
+const ASK_MAX_CHARS = 1000;
+
+/** `text` cut to `max` characters, with an ellipsis when it was longer. */
+function clip(text, max) {
+  const s = String(text);
+  return s.length > max ? `${s.slice(0, max)} …` : s;
+}
+
+/** The question: what the command would do, the command set apart on its own lines, and the ask; under ASK_MAX_CHARS. */
+function questionText(mine) {
+  const note = mine.report.note ? ` ${clip(mine.report.note, 300)}` : "";
+  return `Holdpane held a command. It would ${clip(mine.report.summary, 300)}.${note}\n\nCommand:\n${clip(mine.command, 240)}\n\nRun it?`;
+}
+
 /**
  * Asks in Claude Code's own question dialog, where no pane can be shown (Remote
  * Control: the app answers). Gives up at the deadline; the dialog may stay open
- * after that, its late answer is then ignored. Never throws.
+ * after that, its late answer is then ignored. Only the exact Proceed choice runs the
+ * command; a refused ask is `noask`, and a throw is the caller's error path.
  */
 async function askInstead($, mine, signal, stillMine) {
-  const cmd = mine.command.length > 240 ? `${mine.command.slice(0, 240)} …` : mine.command;
-  const note = mine.report.note ? ` ${String(mine.report.note).slice(0, 240)}` : "";
-  const question = `Holdpane held a command: it would ${mine.report.summary}.${note} Command: ${cmd} Run it?`;
   let outcome = null;
-  $.ui.ask(question, ["Proceed", "Cancel"]).then(
+  $.ui.ask(questionText(mine), { options: [ASK_CANCEL, ASK_PROCEED], header: "Holdpane" }).then(
     (answer) => {
-      outcome = answer === "Proceed" ? "proceed" : "cancel"; // anything but Proceed, "Other" text included, refuses
+      outcome = answer === ASK_PROCEED ? "proceed" : "cancel"; // anything but the Proceed label, typed "Other" text included, refuses
     },
     () => {
       outcome = "noask"; // no dialog in this session (claude -p), or it was dismissed
@@ -234,7 +263,7 @@ async function hold($, e, next, shell) {
   }
   // `deadline` is the one time by which the answer must be in: it is fixed when the pane or
   // the question is shown, and every wait and the last look before `next(e)` use it.
-  const mine = { command: String(e.command), risk, report: null, decision: null, where: "pane", since, deadline: null, limitMs, errorText: "" };
+  const mine = { command: String(e.command), risk, report: null, decision: null, where: "pane", paneOpen: false, since, deadline: null, limitMs, errorText: "" };
   held = mine;
   const stillMine = () => held === mine;
 
@@ -268,12 +297,27 @@ async function hold($, e, next, shell) {
       // Where can the answer come from? A pane needs a surface that draws it (terminal,
       // desktop app). With none (Remote Control, `claude -p`) the host refuses the pane,
       // and the question goes to Claude Code's own dialog, which the app answers.
-      let ask = (await $.session.surfaces()).length === 0;
+      const surfaces = await $.session.surfaces();
+      let ask = surfaces.length === 0;
       if (!ask) {
         try {
           opened = await $.ui.open({ id: PANE_ID, title: "Holdpane", focus: true, rows: paneRows(mine.report) });
-        } catch {
+          mine.paneOpen = true;
+        } catch (error) {
           ask = true; // the host says nobody could answer a pane: ask in the dialog instead
+          debugLog($, `the pane could not be opened, asking in the question dialog instead: ${String(error?.message ?? error).slice(0, 300)}`);
+        }
+      }
+      if (!ask && !opened.isPlaced && !surfaces.includes("terminal")) {
+        // The pane waits unseen: the surfaces that are attached place no panes, and the band
+        // above the prompt is drawn only in the terminal. Close it and ask in the dialog.
+        ask = true;
+        debugLog($, `the pane was not placed (${String(opened.reason ?? "no reason given").slice(0, 300)}) and there is no terminal for the band, asking in the question dialog instead`);
+        try {
+          await $.ui.close({ id: PANE_ID });
+          mine.paneOpen = false;
+        } catch {
+          // nothing to close, or it stays; the finally below tries again
         }
       }
       mine.since = await $.clock.now(); // the wait time runs from here, so a waiting call must not take over before that
@@ -326,7 +370,7 @@ async function hold($, e, next, shell) {
     // unseen and could appear later, so it is closed too. If the hold was taken
     // over as stale, the pane belongs to the new holder and is left alone.
     if (held === mine) {
-      if (mine.where !== "ask") {
+      if (mine.paneOpen) {
         try {
           await $.ui.close({ id: PANE_ID });
         } catch {

@@ -32,13 +32,13 @@ To remove it: `claude plugin uninstall holdpane`.
 
 **Using the pane:** press `2` to Cancel, or click Proceed (or Tab to it and press Enter). Proceed has no hotkey on purpose, so a typed `1` can never run a command. No answer within the wait time (3 minutes by default, see [Settings](#settings)) refuses the command, and so does interrupting the turn (Esc).
 
-**Where the answer comes from:** In the terminal and in the desktop app Holdpane shows the pane (in a terminal narrower than 144 columns, a band above the prompt instead). A Remote Control session has no screen of its own, so Holdpane asks in Claude Code's own question dialog in the app, with Proceed and Cancel; Claude Code's usual permission question comes first (in the terminal as well), and Holdpane's follows. Without an answer within the wait time the command is refused; the question may stay in the app, and answering it later does nothing (tested: Proceed on such a question deleted nothing). In `claude -p` there is nobody to ask, so the command is refused at once and the refusal says why.
+**Where the answer comes from:** In the terminal and in the desktop app Holdpane shows the pane (in a terminal narrower than 144 columns, a band above the prompt instead). A Remote Control session has no screen of its own, and neither has a session whose attached screens place no panes, so there Holdpane asks in Claude Code's own question dialog in the app, with Cancel and Proceed. Only the Proceed choice runs the command: typed text such as "yes" or just "Proceed" refuses it. In the tested version (Claude Code 2.1.337), Claude Code's usual permission question comes first in the terminal and in Remote Control, and Holdpane's follows. Without an answer within the wait time the command is refused; the question may stay in the app, and answering it later does nothing (tested: Proceed on such a question deleted nothing). In `claude -p` there is nobody to ask, so the command is refused at once and the refusal says why.
 
 ## Examples
 
 In a throwaway folder (a copy of a project is fine), ask Claude:
 
-- "Delete the `build` folder with `rm -rf build`." On PowerShell: "Delete the `build` folder with `Remove-Item -Recurse -Force build`."
+- In a folder that has a `build` folder: "Delete the `build` folder with `rm -rf build`." On PowerShell: "Delete the `build` folder with `Remove-Item -Recurse -Force build`." (If there is no `build` folder, there is nothing to lose and the command runs without a pane.)
 - "Run `git reset --hard` to throw away my uncommitted changes." The pane lists the files with uncommitted changes.
 - "Run `git clean -fd` to remove everything untracked." The pane lists what `git clean -n` would remove.
 
@@ -56,7 +56,7 @@ Press `2` to Cancel in each case, and check that Claude reports the refusal.
 
 Every other command runs as normal. If a `cd`, `pushd`, `Set-Location` or `git -C` comes first on the line, Holdpane measures in that folder.
 
-A `rm` or `Remove-Item` whose target does not exist runs without a pane, but only when it is the only command on the line, so that nothing earlier on the line can create the target. Paths with variables or expressions, network paths and (in Bash) paths with anything but plain ASCII characters are still held.
+A `rm` or `Remove-Item` (in PowerShell also its aliases) whose targets do not exist runs without a pane. One check decides this, and it says yes only if the command is written plainly: the line is just `rm` or `Remove-Item`, then options and targets made of letters, digits and `_ . / -` (a drive letter as in `C:/x` is fine). Anything else is held, even when nothing is found: quotes, backslashes, `~`, `$`, `^`, backticks, wildcards, commas, redirects, a second command on the line, and nesting such as `sudo`, `bash -c`, `cmd /c`, `xargs` or `powershell -Command`. Network paths and paths with variables are held too. The measuring must also finish cleanly (exit code 0, a readable result for every target, no error other than "path not found"); a measuring that fails holds the command.
 
 ## What the pane shows
 
@@ -76,9 +76,9 @@ Two settings, set in `/config` (or with `claude plugin configure holdpane`):
 | Setting | Default | Range | What it does |
 |---|---|---|---|
 | `holdMinutes` | 3 | 0.5 to 30 | How long Holdpane waits for your Proceed or Cancel before it refuses the command. A second risky command that has to wait behind a held one is refused after the same time. |
-| `maxCommandChars` | 8000 | 1000 to 16000 | Command lines longer than this are held without being read. |
+| `maxCommandChars` | 8000 | 1000 to 16000 | Command lines longer than this are held without being read. The upper limit keeps the reading of a hostile line short. |
 
-Holdpane reads them when the mod loads. A value outside the range is moved to the nearest limit.
+Holdpane reads them when the mod loads. Only a number counts: anything else (empty, text, yes/no) is the default. A number outside the range is moved to the nearest limit.
 
 ## What it runs and what it sends
 
@@ -104,13 +104,14 @@ It never runs a project's own tools (a migration status command loads your proje
 - The command text of Bash, PowerShell and Monitor tool calls, to decide whether to hold them. It does not read the rest of the conversation.
 - The session folder, and the names and sizes of the files the held command would delete or change.
 - One environment variable, `OS`, to tell Windows from macOS and Linux (function `findTools`). No tokens, keys, passwords or other credentials.
+- Which screens the session draws on (terminal, desktop app, ...), from Claude Code's `$.session.surfaces()`, to choose between the pane and the question dialog.
 - Its two settings (`holdMinutes`, `maxCommandChars`), which Claude Code hands to the mod when it loads.
 
 ### What leaves Holdpane
 
 - The pane on your screen, and a toast when you press Proceed.
-- In a Remote Control session, a question in Claude Code's own dialog: what the command would do, its first 240 characters, Proceed and Cancel. Claude Code carries it to the app connected to that session; Holdpane opens no connection of its own.
-- When it refuses a command, a short text that Claude Code hands to Claude like any tool result, for example: *"Holdpane held this command and did not run it: the user pressed Cancel. It would have: delete 5 files (about 402 B). Do not retry it unless the user asks you to."* It holds the reason and what the command would have done. Nothing else is sent anywhere, and nothing is stored.
+- Where no pane can be shown (Remote Control, or only screens that place no panes), a question in Claude Code's own dialog, of at most about 1000 characters: what the command would do (with the paths), a note, the first 240 characters of the command, Cancel and Proceed. Claude Code carries it to the app connected to that session; Holdpane opens no connection of its own.
+- When it refuses a command, a short text that Claude Code hands to Claude like any tool result, for example: *"Holdpane held this command and did not run it: the user pressed Cancel. It would have: delete 5 files (about 402 B). Do not retry it unless the user asks you to."* It holds the reason and what the command would have done. Holdpane sends nothing else anywhere and stores nothing itself; what Claude Code does with the question and with this text is Claude Code's own matter.
 
 ## What is different from the original
 
@@ -119,8 +120,8 @@ The original is a good small example, written for macOS and Linux. This version:
 - **Hooks PowerShell and Monitor too**, and reads PowerShell syntax: parameter abbreviations, `-Recurse:$false`, `-WhatIf`, backtick line continuation, script blocks like `try{...}`, comments, here-strings, `Start-Process`, nested `powershell -Command` and `cmd /c`.
 - **Finds its tools on Windows** instead of assuming them. It locates Git's `bash`, `find`, `du` and `sleep` through `git --exec-path`. On a normal Windows PATH, `find` is the Windows `find` and `bash` can be the WSL launcher, which would measure wrongly.
 - **Measures PowerShell natively** with `powershell.exe`. Paths travel as ASCII JSON on stdin, so umlauts survive and nothing in a path can run as code. Junctions and symbolic links are counted, not followed.
-- **Fails closed.** Every hook has a `.catch`: if the mod itself throws, the command is refused instead of slipping through, and the refusal names the cause and tells Claude to ask you. Command lines over 8000 characters (a setting, at most 16000) are held unread, which keeps the reading of a hostile line short: the slowest case found takes about 1.5 seconds at 16000 characters.
-- <a id="measuring-only-reads"></a>**Measuring only reads.** The measuring happens before you answer Holdpane's question. In the terminal and in Remote Control, Claude Code's own permission question comes first when the tool needs one, and Holdpane's follows; in `claude -p`, which has nobody to ask, Holdpane ran before the permission check in the test. So it never runs a project's own tools (a migration status command loads your project's code) and it starts Git with `core.fsmonitor=false`. Network paths (`\\server\share`) are not touched.
+- **Fails closed.** Every hook has a `.catch`: if the mod itself throws, the command is refused instead of slipping through, and the refusal says why (the cause, where Holdpane knows it) and tells Claude to ask you. Command lines over 8000 characters (a setting, at most 16000) are held unread, which keeps the reading of a hostile line short: the slowest case found takes about 1.5 seconds at 16000 characters.
+- <a id="measuring-only-reads"></a>**Measuring only reads.** The measuring happens before you answer Holdpane's question. In the tested version (Claude Code 2.1.337), Claude Code's own permission question comes first in the terminal and in Remote Control when the tool needs one, and Holdpane's follows; in `claude -p`, which has nobody to ask, Holdpane ran before the permission check in the test. So it never runs a project's own tools (a migration status command loads your project's code) and it starts Git with `core.fsmonitor=false`. Network paths (`\\server\share`) are not touched.
 - **Reads the command line properly.** It splits at `;`, `|`, `&&`, `||`, `&` and line breaks, but not inside quotes. Quotes in comments, heredocs and here-strings don't confuse it, and if a quote is left open it reads the line again without regard to quotes.
 
 ## Requirements
@@ -164,7 +165,7 @@ Installation im Claude-Code-Terminal: `/plugin install holdpane --marketplace Fl
 
 Es startet nur `git`, `bash`, `find`, `du`, `sleep` und `powershell.exe`, und nur zum Lesen. Es baut keine Netzverbindung auf, hat keine Telemetrie, liest keine Zugangsdaten (nur die Umgebungsvariable `OS`, um Windows zu erkennen) und speichert nichts. Lehnt es einen Befehl ab, bekommt Claude wie bei jedem Tool-Ergebnis einen kurzen Text mit dem Grund und dem, was der Befehl getan hätte. Es ist ein Sicherheitsnetz, kein Berechtigungssystem: Harte Sperren gehören in die Permission-Regeln. Die Grenzen stehen oben unter *Known limits*.
 
-Ohne Bildschirm fragt Holdpane nach: In einer Remote-Control-Sitzung stellt es die Frage im Fragedialog von Claude Code in der App, bei `claude -p` lehnt es sofort ab und nennt den Grund. Die Wartezeit beträgt 3 Minuten und lässt sich einstellen (`holdMinutes` in `/config`), ebenso die Länge, ab der eine Befehlszeile ungelesen angehalten wird (`maxCommandChars`). Ein `rm` auf ein Ziel, das nicht existiert, läuft ohne Pane durch.
+Ohne Bildschirm fragt Holdpane nach: In einer Remote-Control-Sitzung stellt es die Frage im Fragedialog von Claude Code in der App (nur die Auswahl „Proceed (run it)“ führt den Befehl aus, getippter Text nie), bei `claude -p` lehnt es sofort ab und nennt den Grund. Die Wartezeit beträgt standardmäßig 3 Minuten und lässt sich einstellen (`holdMinutes` in `/config`), ebenso die Länge, ab der eine Befehlszeile ungelesen angehalten wird (`maxCommandChars`, höchstens 16000). Ein `rm` oder `Remove-Item` auf ein Ziel, das nicht existiert, läuft nur dann ohne Pane durch, wenn es als einziger Befehl auf der Zeile steht und schlicht geschrieben ist (ohne Anführungszeichen, Backslash, Platzhalter, Umleitung oder Verschachtelung) und die Messung sauber durchlief; dazu gilt der Hinweis auf das Zeitfenster unter *Known limits*.
 
 Hat Holdpane dir einen Befehl erspart, hilft ein Stern auf GitHub anderen, es zu finden.
 
