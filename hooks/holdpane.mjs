@@ -107,13 +107,67 @@ function waitText(ms) {
   return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
 }
 
-/** A command line of one plain command: nothing on it can create a target before the command runs. */
-function isSingleCommand(text) {
-  return !/[;&|\r\n`(){}]/.test(text);
-}
+// What canPass accepts, spelled as plain as possible so that the shell, PowerShell and
+// Holdpane read a word the same way: no quotes, no backslash, no ~ ^ ` $ @, no wildcard
+// * ? [, no + and no comma. A target may begin with a drive letter and a slash (C:/x).
+const SIMPLE_TARGET = /^(?:[A-Za-z]:\/)?[A-Za-z0-9_./][A-Za-z0-9_./-]*$/;
+const SIMPLE_VALUE = /^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/;
+const SIMPLE_OPTION_BASH = /^--?[A-Za-z][A-Za-z-]*$/;
+const SIMPLE_OPTION_PS = /^-[A-Za-z]+$/;
 
-/** Targets only made of plain ASCII path characters: Git's bash re-reads other characters at start, so "not found" is not trustworthy for them. */
-const PLAIN_TARGET = /^[A-Za-z0-9_./\\:~*?@+,=%# -]+$/;
+/**
+ * The one place that lets a risky command through without a pane (the rule: a `rm` or
+ * `Remove-Item` whose targets do not exist has nothing to lose). It says yes only when
+ * all of this holds, and every other case is held:
+ *  - the measuring is complete: it found nothing for every target (`report.nothing`,
+ *    which the measuring sets only for a clean run with a well-formed result);
+ *  - the raw command text is `rm` (in PowerShell also its aliases) directly, then options
+ *    and targets made of simple characters only (see SIMPLE_TARGET), so there is no
+ *    redirect, no second command, no nesting (`sudo`, `bash -c`, `cmd /c`, `xargs`, ...)
+ *    and nothing the shell could expand to a different name than the one measured;
+ *  - the targets read from those words are exactly the ones that were measured.
+ * `shell` is "bash", "ps" or "any" (Monitor: the shell is not known, so the Bash rule).
+ */
+function canPass(text, shell, risk, report) {
+  const asPs = shell === "ps";
+  if (report === null || report.nothing !== true || risk.kind !== "rm" || risk.piped === true || risk.unmeasurable === true || (risk.dir ?? null) !== null || risk.shell !== (asPs ? "ps" : "bash")) {
+    return false;
+  }
+  const words = String(text).trim().split(/[ \t]+/);
+  if (asPs ? !PS_REMOVE.has(words[0].toLowerCase()) : words[0] !== "rm") {
+    return false;
+  }
+  const targets = [];
+  for (let i = 1; i < words.length; i += 1) {
+    const word = words[i];
+    if (!(asPs ? SIMPLE_OPTION_PS : SIMPLE_OPTION_BASH).test(word)) {
+      if (!SIMPLE_TARGET.test(word)) {
+        return false;
+      }
+      targets.push(word);
+      continue;
+    }
+    if (!asPs) {
+      continue; // rm -rf, --force: options of rm take no value
+    }
+    // PowerShell: read the parameter the way the classifier does, so its value is not taken for a target.
+    const name = word.slice(1).toLowerCase();
+    if (isParam(name, "path", 2) || isParam(name, "literalpath", 1)) {
+      i += 1;
+      if (!SIMPLE_TARGET.test(words[i] ?? "")) {
+        return false;
+      }
+      targets.push(words[i]);
+    } else if (!isParam(name, "recurse", 1) && !isParam(name, "force", 2) && !isParam(name, "whatif", 2) && PS_VALUE_PARAMS.some((n) => n.startsWith(name))) {
+      i += 1;
+      if (!SIMPLE_VALUE.test(words[i] ?? "")) {
+        return false;
+      }
+    }
+  }
+  const measured = risk.targets.map((t) => (typeof t === "string" ? t : t.p));
+  return targets.length > 0 && targets.length === measured.length && targets.every((t, i) => t === measured[i]);
+}
 
 /**
  * Asks in Claude Code's own question dialog, where no pane can be shown (Remote
@@ -197,8 +251,8 @@ async function hold($, e, next, shell) {
       : await measure($, risk, cwd);
     summary = mine.report.summary;
 
-    if (mine.report.nothing === true && isSingleCommand(text)) {
-      // The target is not there and nothing earlier on the line can create it: nothing to lose, so no hold.
+    if (canPass(text, shell, risk, mine.report)) {
+      // Nothing to lose (see canPass): no hold.
       mine.decision = "pass";
     } else {
       // Where can the answer come from? A pane needs a surface that draws it (terminal,
@@ -1127,12 +1181,12 @@ for p in "$@"; do
     paths+=("$p")
   fi
 done
-if (( \${#paths[@]} == 0 )); then echo "0 0 0"; exit 0; fi
+if (( \${#paths[@]} == 0 )); then echo "0 0 0 $#"; exit 0; fi
 # A relative path gets ./ in front, so find never reads a name like -delete as an action.
 for i in "\${!paths[@]}"; do case "\${paths[$i]}" in /*) ;; *) paths[$i]="./\${paths[$i]}";; esac; done
 files=$(find "\${paths[@]}" \\( -type f -o -type l \\) 2>/dev/null | wc -l | tr -d ' ')
 kb=$(du -skc "\${paths[@]}" 2>/dev/null | tail -n1 | cut -f1)
-echo "$files $(( \${kb:-0} * 1024 )) \${#paths[@]}"
+echo "$files $(( \${kb:-0} * 1024 )) \${#paths[@]} $#"
 find "\${paths[@]}" \\( -type f -o -type l \\) 2>/dev/null | head -n ${LIST_MAX}
 `;
 
@@ -1149,14 +1203,15 @@ async function measureRm($, risk, cwd) {
     return unexpandedReport(risk, risk.targets);
   }
   const run = await runBash($, RM_SCRIPT, risk.targets, { cwd, timeoutMs: 15000 });
-  if (run.exitCode !== 0 && run.stdout.trim() === "") {
-    return { summary: `${risk.label} (could not measure it)`, lines: [], note: `bash failed: ${run.stderr.trim().slice(0, 200)}` };
+  const [head, ...rest] = run.stdout.split("\n").map((l) => l.replace(/\r$/, "")).filter((l) => l !== "");
+  // The first line is "files bytes found targets"; anything else is a measuring that failed.
+  if (!/^\d+ \d+ \d+ \d+$/.test(head ?? "")) {
+    return { summary: `${risk.label} (could not measure it)`, lines: [], note: `The measuring gave no result I can read${run.stderr.trim() === "" ? "" : `: ${run.stderr.trim().slice(0, 200)}`}.` };
   }
-  const [head, ...rest] = run.stdout.split("\n").filter((l) => l !== "");
-  const [files, bytes, found] = (head ?? "0 0 0").split(" ").map(Number);
+  const [files, bytes, found, seen] = head.split(" ").map(Number);
   if (!found) {
-    // Only for plain ASCII paths: Git's bash re-reads other characters at start, so "not found" is not certain for them.
-    return { summary: `delete nothing: no file matches ${risk.targets.join(" ")}`, lines: [], note: "The paths don't exist, so rm has nothing to remove.", nothing: risk.targets.every((t) => PLAIN_TARGET.test(t)) };
+    // Only a clean run (exit code 0) that saw every target and found none says there is nothing; canPass decides what that allows.
+    return { summary: `delete nothing: no file matches ${risk.targets.join(" ")}`, lines: [], note: "The paths don't exist, so rm has nothing to remove.", nothing: run.exitCode === 0 && seen === risk.targets.length };
   }
   if (!files) {
     return { summary: `delete ${found} ${found === 1 ? "path" : "paths"} with no files in ${found === 1 ? "it" : "them"}`, lines: [], note: `Paths: ${risk.targets.join(" ")}` };
@@ -1174,12 +1229,14 @@ async function measureRm($, risk, cwd) {
 const PS_RM_SCRIPT = [
   "$ErrorActionPreference='SilentlyContinue'",
   "$in=([Console]::In.ReadToEnd()|ConvertFrom-Json).t",
-  "$n=0;$bytes=0;$found=0;$links=0",
+  "if($null -eq $in){'no input'; exit 3}",
+  "$n=0;$bytes=0;$found=0;$links=0;$bad=0;$seen=0",
   "$list=New-Object Collections.ArrayList;$stack=New-Object Collections.Stack",
-  "foreach($t in @($in)){ if($t.lit){$r=@(Get-Item -LiteralPath $t.p -Force)}else{$r=@(Get-Item -Path $t.p -Force)}; foreach($i in $r){ $found++; if($i -is [IO.DirectoryInfo]){ if($i.Attributes -band 1024){$links++}else{$stack.Push($i)} }else{ $n++; $bytes+=$i.Length; if($list.Count -lt " + LIST_MAX + "){[void]$list.Add($i.FullName)} } } }",
+  "foreach($t in @($in)){ if($null -ne $t.p){$seen++}; $e=$null; if($t.lit){$r=@(Get-Item -LiteralPath $t.p -Force -ErrorVariable e)}else{$r=@(Get-Item -Path $t.p -Force -ErrorVariable e)}; foreach($x in @($e)){ if($x.FullyQualifiedErrorId -notlike 'PathNotFound*'){$bad++} }; foreach($i in $r){ $found++; if($i -is [IO.DirectoryInfo]){ if($i.Attributes -band 1024){$links++}else{$stack.Push($i)} }else{ $n++; $bytes+=$i.Length; if($list.Count -lt " + LIST_MAX + "){[void]$list.Add($i.FullName)} } } }",
   "while($stack.Count -gt 0){ $d=$stack.Pop(); try{ foreach($c in $d.EnumerateFileSystemInfos()){ if($c -is [IO.DirectoryInfo]){ if($c.Attributes -band 1024){$links++}else{$stack.Push($c)} }else{ $n++; $bytes+=$c.Length; if($list.Count -lt " + LIST_MAX + "){[void]$list.Add($c.FullName)} } } }catch{} }",
-  "'{0} {1} {2} {3}' -f $n,$bytes,$found,$links",
+  "'{0} {1} {2} {3} {4} {5}' -f $n,$bytes,$found,$links,$bad,$seen",
   "foreach($p in $list){[Uri]::EscapeDataString($p)}",
+  "exit 0",
 ].join("; ");
 
 async function measureRmPs($, risk, cwd) {
@@ -1188,7 +1245,8 @@ async function measureRmPs($, risk, cwd) {
     return { summary: `${risk.label}: deletes every matching file in the folder and below it`, lines: [], note: `Paths: ${paths.join(" ")}. I don't measure del /s, because it matches names at every level.` };
   }
   if (paths.length === 0) {
-    return { summary: `${risk.label} on what the pipeline passes it`, lines: [], note: "The paths come from an earlier command, so I can't list them." };
+    // No path is named on the line, so there is nothing to look at. A pipeline may still hand it paths; they are not known here.
+    return { summary: `${risk.label} with no path named`, lines: [], note: "No path is named on the command line, so I can't list what it removes (it may take its paths from an earlier command in a pipeline)." };
   }
   if (paths.some(isNetworkPath)) {
     return networkReport(risk, paths);
@@ -1197,11 +1255,12 @@ async function measureRmPs($, risk, cwd) {
     return unexpandedReport(risk, paths);
   }
   const run = await runPowerShell($, PS_RM_SCRIPT, { t: risk.targets.map(({ p, lit }) => ({ p, lit })) }, { cwd, timeoutMs: 25000 });
-  if (run.exitCode !== 0 && run.stdout.trim() === "") {
-    return { summary: `${risk.label} (could not measure it)`, lines: [], note: `PowerShell failed: ${run.stderr.trim().slice(0, 200)}` };
-  }
   const [head, ...rest] = run.stdout.split("\n").map((l) => l.trim()).filter((l) => l !== "");
-  const [files, bytes, found, links] = (head ?? "0 0 0 0").split(" ").map(Number);
+  // The first line is "files bytes found links bad seen"; anything else is a measuring that failed.
+  if (!/^\d+ \d+ \d+ \d+ \d+ \d+$/.test(head ?? "")) {
+    return { summary: `${risk.label} (could not measure it)`, lines: [], note: `The measuring gave no result I can read${run.stderr.trim() === "" ? "" : `: ${run.stderr.trim().slice(0, 200)}`}.` };
+  }
+  const [files, bytes, found, links, bad, seen] = head.split(" ").map(Number);
   const base = cwd.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   const lines = rest.map((l) => {
     const full = decodeURIComponent(l).replace(/\\/g, "/");
@@ -1212,7 +1271,8 @@ async function measureRmPs($, risk, cwd) {
     links ? `${links} junction or symbolic link folder${links === 1 ? "" : "s"} not followed.` : "",
   ].filter((s) => s !== "").join(" ");
   if (!found) {
-    return { summary: `delete nothing: no file matches ${paths.join(" ")}`, lines: [], note: "The paths don't exist, so there is nothing to remove.", nothing: true };
+    // Only a clean run that saw every target and met no error other than "path not found" (a drive it cannot look at, no access) says there is nothing.
+    return { summary: `delete nothing: no file matches ${paths.join(" ")}`, lines: [], note: "The paths don't exist, so there is nothing to remove.", nothing: run.exitCode === 0 && bad === 0 && seen === paths.length };
   }
   if (!files) {
     return { summary: `delete ${found} ${found === 1 ? "path" : "paths"} with no files in ${found === 1 ? "it" : "them"}`, lines: [], note: `Paths: ${paths.join(" ")}. ${extra}`.trim() };
