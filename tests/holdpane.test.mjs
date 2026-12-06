@@ -255,3 +255,160 @@ test("time: a line over 16000 characters is held without being read, whatever th
   const r = await outcome("Bash", "1".repeat(MAX_READ), { options: { maxCommandChars: 100000 } });
   assert.equal(r.how, "pass");
 });
+
+// ---- Deadline: an answer counts only if it comes in time ----------------------------------------
+//
+// The tests drive the clock: every wait of the module moves it by 250 ms, and `sleepHook` runs
+// inside the wait, which is where an answer can arrive in the last pause before the deadline.
+
+const SHORT = { holdMinutes: 0.5 }; // 30 seconds
+const LIMIT_MS = 30000;
+
+/** The label of the Proceed choice in what `ui.ask` was given. */
+function proceedLabel(asked) {
+  const options = Array.isArray(asked.options) ? asked.options : asked.options.options;
+  return options.find((o) => /proceed/i.test(o));
+}
+
+/** A host whose ask never answers by itself; `answer(label)` answers it. */
+function askingHost(extra = {}) {
+  let resolveAsk = () => {};
+  const overrides = {
+    surfaces: [],
+    exists: new Set(["src"]),
+    askImpl: () => new Promise((resolve) => { resolveAsk = resolve; }),
+    ...extra,
+  };
+  return { overrides, answer: (label) => resolveAsk(label) };
+}
+
+test("deadline (question): an answer in the last pause before the deadline does not run the command", async () => {
+  const { overrides, answer } = askingHost();
+  const host = await setup(MODULE, SHORT, overrides);
+  let sent = false;
+  host.sleepHook = (h) => {
+    if (h.asked.length > 0 && !sent && h.now + 250 >= h.asked[0].at + LIMIT_MS) {
+      sent = true;
+      answer(proceedLabel(h.asked[0])); // arrives during the pause that ends past the deadline
+    }
+  };
+  const r = await callTool(host, "Bash", "rm -rf src");
+  assert.ok(sent, "the answer was not sent");
+  assert.equal(r.ran, false);
+  assert.match(r.deny, /no answer within 30 seconds/);
+});
+
+test("deadline (question): an answer before the deadline runs the command", async () => {
+  const { overrides, answer } = askingHost();
+  const host = await setup(MODULE, SHORT, overrides);
+  let sent = false;
+  host.sleepHook = (h) => {
+    if (h.asked.length > 0 && !sent && h.now >= h.asked[0].at + LIMIT_MS - 3000) {
+      sent = true;
+      answer(proceedLabel(h.asked[0]));
+    }
+  };
+  const r = await callTool(host, "Bash", "rm -rf src");
+  assert.ok(sent);
+  assert.equal(r.ran, true);
+});
+
+test("deadline (pane): an answer in the last pause before the deadline does not run the command", async () => {
+  const host = await setup(MODULE, SHORT, { surfaces: ["terminal"], exists: new Set(["src"]) });
+  let pressed = false;
+  host.sleepHook = (h) => {
+    if (h.opened.length > 0 && !pressed && h.now + 250 >= h.opened[0].at + LIMIT_MS) {
+      pressed = true;
+      h.press("Proceed");
+    }
+  };
+  const r = await callTool(host, "Bash", "rm -rf src");
+  assert.ok(pressed, "Proceed was not pressed");
+  assert.equal(r.ran, false);
+  assert.match(r.deny, /no answer within 30 seconds/);
+});
+
+test("deadline (pane): Proceed before the deadline runs the command, Cancel does not", async () => {
+  for (const [label, ran] of [["Proceed", true], ["Cancel", false]]) {
+    const host = await setup(MODULE, SHORT, { surfaces: ["terminal"], exists: new Set(["src"]) });
+    let pressed = false;
+    host.sleepHook = (h) => {
+      if (h.opened.length > 0 && !pressed && h.now >= h.opened[0].at + 5000) {
+        pressed = true;
+        h.press(label);
+      }
+    };
+    const r = await callTool(host, "Bash", "rm -rf src");
+    assert.equal(r.ran, ran, label);
+  }
+});
+
+test("deadline: the wait time is counted from when the pane is shown, whatever the setting is", async () => {
+  for (const minutes of [0.5, 1, 3]) {
+    const host = await setup(MODULE, { holdMinutes: minutes }, { surfaces: ["terminal"], exists: new Set(["src"]) });
+    const r = await callTool(host, "Bash", "rm -rf src");
+    assert.equal(r.ran, false);
+    const waited = host.now - host.opened[0].at;
+    assert.ok(waited >= minutes * 60000 && waited <= minutes * 60000 + 1500, `${minutes} min: waited ${waited} ms`);
+  }
+});
+
+test("interrupt: a turn interrupted while the pane is closing after Proceed does not run the command", async () => {
+  const controller = new AbortController();
+  const host = await setup(MODULE, SHORT, { surfaces: ["terminal"], exists: new Set(["src"]), closeImpl: async () => controller.abort() });
+  let pressed = false;
+  host.sleepHook = (h) => {
+    if (h.opened.length > 0 && !pressed) {
+      pressed = true;
+      h.press("Proceed");
+    }
+  };
+  const r = await callTool(host, "Bash", "rm -rf src", { signal: controller.signal });
+  assert.ok(pressed);
+  assert.equal(r.ran, false);
+  assert.match(r.deny, /interrupted/);
+});
+
+test("interrupt: a turn interrupted before anything is shown opens no pane and asks no question", async () => {
+  for (const surfaces of [["terminal"], []]) {
+    // already interrupted when the call starts
+    const controller = new AbortController();
+    controller.abort();
+    const a = await setup(MODULE, SHORT, { surfaces, exists: new Set(["src"]) });
+    const ra = await callTool(a, "Bash", "rm -rf src", { signal: controller.signal });
+    assert.equal(ra.ran, false);
+    assert.equal(a.opened.length + a.asked.length, 0, `surfaces ${surfaces}: something was shown`);
+    assert.match(ra.deny, /interrupted/);
+
+    // interrupted during the measuring
+    const during = new AbortController();
+    const b = await setup(MODULE, SHORT, {
+      surfaces,
+      exists: new Set(["src"]),
+      run: async (argv, init, host, def) => {
+        if (argv[3] === "holdpane") {
+          during.abort();
+        }
+        return def(argv, init);
+      },
+    });
+    const rb = await callTool(b, "Bash", "rm -rf src", { signal: during.signal });
+    assert.equal(rb.ran, false);
+    assert.equal(b.opened.length + b.asked.length, 0, `surfaces ${surfaces}: something was shown after the interrupt`);
+    assert.match(rb.deny, /interrupted/);
+  }
+});
+
+test("interrupt: a turn interrupted while the question waits stops the wait", async () => {
+  const controller = new AbortController();
+  const { overrides } = askingHost();
+  const host = await setup(MODULE, SHORT, overrides);
+  host.sleepHook = (h) => {
+    if (h.asked.length > 0) {
+      controller.abort();
+    }
+  };
+  const r = await callTool(host, "Bash", "rm -rf src", { signal: controller.signal });
+  assert.equal(r.ran, false);
+  assert.match(r.deny, /interrupted/);
+});

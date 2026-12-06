@@ -174,10 +174,10 @@ function canPass(text, shell, risk, report) {
 
 /**
  * Asks in Claude Code's own question dialog, where no pane can be shown (Remote
- * Control: the app answers). Gives up after `limitMs`; the dialog may stay open
+ * Control: the app answers). Gives up at the deadline; the dialog may stay open
  * after that, its late answer is then ignored. Never throws.
  */
-async function askInstead($, mine, limitMs, signal) {
+async function askInstead($, mine, signal, stillMine) {
   const cmd = mine.command.length > 240 ? `${mine.command.slice(0, 240)} …` : mine.command;
   const note = mine.report.note ? ` ${String(mine.report.note).slice(0, 240)}` : "";
   const question = `Holdpane held a command: it would ${mine.report.summary}.${note} Command: ${cmd} Run it?`;
@@ -190,12 +190,14 @@ async function askInstead($, mine, limitMs, signal) {
       outcome = "noask"; // no dialog in this session (claude -p), or it was dismissed
     },
   );
-  const startedAt = await $.clock.now();
   while (outcome === null) {
     if (signal.aborted) {
       return "interrupted";
     }
-    if ((await $.clock.now()) - startedAt > limitMs) {
+    if (!stillMine()) {
+      return "taken";
+    }
+    if ((await $.clock.now()) >= mine.deadline) {
       return "timeout";
     }
     await pause($);
@@ -230,8 +232,11 @@ async function hold($, e, next, shell) {
     await pause($);
     since = await $.clock.now();
   }
-  const mine = { command: String(e.command), risk, report: null, decision: null, where: "pane", since, limitMs, errorText: "" };
+  // `deadline` is the one time by which the answer must be in: it is fixed when the pane or
+  // the question is shown, and every wait and the last look before `next(e)` use it.
+  const mine = { command: String(e.command), risk, report: null, decision: null, where: "pane", since, deadline: null, limitMs, errorText: "" };
   held = mine;
+  const stillMine = () => held === mine;
 
   let opened = { isPlaced: false };
   let decision;
@@ -257,6 +262,8 @@ async function hold($, e, next, shell) {
     if (canPass(text, shell, risk, mine.report)) {
       // Nothing to lose (see canPass): no hold.
       mine.decision = "pass";
+    } else if (next.signal.aborted) {
+      mine.decision = "interrupted"; // the user interrupted during the measuring: show nothing
     } else {
       // Where can the answer come from? A pane needs a surface that draws it (terminal,
       // desktop app). With none (Remote Control, `claude -p`) the host refuses the pane,
@@ -270,9 +277,12 @@ async function hold($, e, next, shell) {
         }
       }
       mine.since = await $.clock.now(); // the wait time runs from here, so a waiting call must not take over before that
-      if (ask) {
+      mine.deadline = mine.since + limitMs;
+      if (next.signal.aborted) {
+        mine.decision = "interrupted"; // interrupted while the pane was opening: do not leave a question behind
+      } else if (ask) {
         mine.where = "ask";
-        mine.decision = await askInstead($, mine, limitMs, next.signal);
+        mine.decision = await askInstead($, mine, next.signal, stillMine);
       } else {
         if (!opened.isPlaced) {
           mine.where = "band";
@@ -283,11 +293,26 @@ async function hold($, e, next, shell) {
             mine.decision = "interrupted";
             break;
           }
-          if ((await $.clock.now()) - mine.since > limitMs) {
+          if (!stillMine()) {
+            mine.decision = "taken";
+            break;
+          }
+          if ((await $.clock.now()) >= mine.deadline) {
             mine.decision = "timeout";
             break;
           }
           await pause($);
+        }
+      }
+      if (mine.decision === "proceed") {
+        // An answer that came in during the last pause is checked against the deadline, the
+        // interruption and the hold before it counts.
+        if (!stillMine()) {
+          mine.decision = "taken";
+        } else if (next.signal.aborted) {
+          mine.decision = "interrupted";
+        } else if ((await $.clock.now()) >= mine.deadline) {
+          mine.decision = "timeout";
         }
       }
     }
@@ -319,6 +344,15 @@ async function hold($, e, next, shell) {
     }
   }
 
+  if (decision === "pass" || decision === "proceed") {
+    // The last look, right before `next(e)`: closing the pane took time, and the turn may have
+    // been interrupted meanwhile. A late answer or an interrupted turn does not run the command.
+    if (next.signal.aborted) {
+      decision = "interrupted";
+    } else if (decision === "proceed" && (await $.clock.now()) >= mine.deadline) {
+      decision = "timeout";
+    }
+  }
   if (decision === "pass") {
     return next(e);
   }
@@ -330,11 +364,12 @@ async function hold($, e, next, shell) {
     cancel: "the user pressed Cancel",
     timeout: `no answer within ${waitText(limitMs)}`,
     interrupted: "the turn was interrupted",
+    taken: "another held command took over before it was answered",
     error: `Holdpane hit an error while holding it${mine.errorText === "" ? "" : ` (${mine.errorText})`}`,
     noask: "the user can't be asked here (this session has no screen and no question dialog, for example claude -p) or the question was dismissed",
   }[decision] ?? "no answer was recorded";
   // After an error or when nobody can be asked, the command was not judged: say so, and who decides.
-  const hint = decision === "error" || decision === "noask" ? " This is a safety stop, not a judgement of the command. Tell the user what you wanted to run and let them decide." : "";
+  const hint = decision === "error" || decision === "noask" || decision === "taken" ? " This is a safety stop, not a judgement of the command. Tell the user what you wanted to run and let them decide." : "";
   return {
     deny: `Holdpane held this command and did not run it: ${why}. It would have: ${summary}.${hint} Do not retry it unless the user asks you to.`,
   };
