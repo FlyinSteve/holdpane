@@ -110,6 +110,7 @@ It never runs a project's own tools (a migration status command loads your proje
 ### What leaves Holdpane
 
 - The pane on your screen, and a toast when you press Proceed.
+- When it has to choose another way because no pane can be shown, one line in Claude Code's debug log (`$.ui.log`, to the debug log only) saying why.
 - Where no pane can be shown (Remote Control, or only screens that place no panes), a question in Claude Code's own dialog, of at most about 1000 characters: what the command would do (with the paths), a note, the first 240 characters of the command, Cancel and Proceed. Claude Code carries it to the app connected to that session; Holdpane opens no connection of its own.
 - When it refuses a command, a short text that Claude Code hands to Claude like any tool result, for example: *"Holdpane held this command and did not run it: the user pressed Cancel. It would have: delete 5 files (about 402 B). Do not retry it unless the user asks you to."* It holds the reason and what the command would have done. Holdpane sends nothing else anywhere and stores nothing itself; what Claude Code does with the question and with this text is Claude Code's own matter.
 
