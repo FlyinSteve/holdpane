@@ -43,9 +43,12 @@ const LIST_MAX = 10;
 const DEFAULT_HOLD_MINUTES = 3;
 const HOLD_MINUTES_RANGE = [0.5, 30];
 // Longer command lines are held without being read: the reading is where a
-// pathological input could cost time, and no real risky command is this long.
+// pathological input could cost time, and no real risky command is this long. The upper
+// bound is what the reading does in a safe time: some patterns on a hostile line cost time
+// that grows with the square of its length (about 1.4 s at 16000 characters, 30 s at 100000;
+// the host gives a hook 10 s of its own time). The test file checks this bound.
 const DEFAULT_MAX_COMMAND = 8000;
-const MAX_COMMAND_RANGE = [1000, 100000];
+const MAX_COMMAND_RANGE = [1000, 16000];
 // git for the measuring: fsmonitor runs a program named in the repository's config.
 const GIT = ["git", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
 

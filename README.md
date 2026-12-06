@@ -76,7 +76,7 @@ Two settings, set in `/config` (or with `claude plugin configure holdpane`):
 | Setting | Default | Range | What it does |
 |---|---|---|---|
 | `holdMinutes` | 3 | 0.5 to 30 | How long Holdpane waits for your Proceed or Cancel before it refuses the command. A second risky command that has to wait behind a held one is refused after the same time. |
-| `maxCommandChars` | 8000 | 1000 to 100000 | Command lines longer than this are held without being read. |
+| `maxCommandChars` | 8000 | 1000 to 16000 | Command lines longer than this are held without being read. |
 
 Holdpane reads them when the mod loads. A value outside the range is moved to the nearest limit.
 
@@ -119,7 +119,7 @@ The original is a good small example, written for macOS and Linux. This version:
 - **Hooks PowerShell and Monitor too**, and reads PowerShell syntax: parameter abbreviations, `-Recurse:$false`, `-WhatIf`, backtick line continuation, script blocks like `try{...}`, comments, here-strings, `Start-Process`, nested `powershell -Command` and `cmd /c`.
 - **Finds its tools on Windows** instead of assuming them. It locates Git's `bash`, `find`, `du` and `sleep` through `git --exec-path`. On a normal Windows PATH, `find` is the Windows `find` and `bash` can be the WSL launcher, which would measure wrongly.
 - **Measures PowerShell natively** with `powershell.exe`. Paths travel as ASCII JSON on stdin, so umlauts survive and nothing in a path can run as code. Junctions and symbolic links are counted, not followed.
-- **Fails closed.** Every hook has a `.catch`: if the mod itself throws, the command is refused instead of slipping through, and the refusal names the cause and tells Claude to ask you. Command lines over 8000 characters (a setting) are held unread, and the line reader runs in bounded time on hostile input.
+- **Fails closed.** Every hook has a `.catch`: if the mod itself throws, the command is refused instead of slipping through, and the refusal names the cause and tells Claude to ask you. Command lines over 8000 characters (a setting, at most 16000) are held unread, which keeps the reading of a hostile line short: the slowest case found takes about 1.5 seconds at 16000 characters.
 - <a id="measuring-only-reads"></a>**Measuring only reads.** The measuring happens before you answer Holdpane's question. In the terminal and in Remote Control, Claude Code's own permission question comes first when the tool needs one, and Holdpane's follows; in `claude -p`, which has nobody to ask, Holdpane ran before the permission check in the test. So it never runs a project's own tools (a migration status command loads your project's code) and it starts Git with `core.fsmonitor=false`. Network paths (`\\server\share`) are not touched.
 - **Reads the command line properly.** It splits at `;`, `|`, `&&`, `||`, `&` and line breaks, but not inside quotes. Quotes in comments, heredocs and here-strings don't confuse it, and if a quote is left open it reads the line again without regard to quotes.
 

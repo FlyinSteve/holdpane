@@ -28,10 +28,10 @@
     "maxCommandChars": {
       "type": "number",
       "title": "Longest command read (characters)",
-      "description": "Command lines longer than this are held without being read. Default 8000, from 1000 to 100000.",
+      "description": "Command lines longer than this are held without being read. Default 8000, from 1000 to 16000.",
       "default": 8000,
       "min": 1000,
-      "max": 100000
+      "max": 16000
     }
   }
 }

@@ -208,3 +208,50 @@ test("PowerShell with no path named is not reported as a pipeline", async () => 
   assert.ok(!/pipeline passes/i.test(question), question);
   assert.match(question, /no path named/);
 });
+
+// ---- Time: reading a hostile command line ------------------------------------------------------
+//
+// Some patterns on a long line cost time that grows with the square of its length (the reviews
+// found 14 to 30 seconds at 100000 characters). The host gives a hook 10 seconds of its own time,
+// so the longest line that is read is limited to 16000 characters, where these take about a second.
+
+const MAX_READ = 16000;
+const HOSTILE = {
+  digits: "1".repeat(MAX_READ),
+  "closing parentheses": `${")".repeat(MAX_READ - 1)}x`,
+  "closing braces": `${"}".repeat(MAX_READ - 1)}x`,
+  "a, spaces, a": `a${" ".repeat(MAX_READ - 2)}a`,
+  "spaces after rm": `rm${" ".repeat(MAX_READ - 2)}`,
+  "digits after a redirect": `echo x >${"1".repeat(MAX_READ - 8)}`,
+  "Remove-Item with a long list": `Remove-Item -Recurse ${"a,".repeat((MAX_READ - 21) / 2)}`,
+  "nested quotes": `${"'\"".repeat(MAX_READ / 2)}`,
+  "backslashes": "\\".repeat(MAX_READ),
+  "backticks": "`".repeat(MAX_READ),
+  "heredoc openers": "<<a\n".repeat(MAX_READ / 4),
+};
+const TIME_BUDGET_MS = 5000; // half of what the host gives a hook, for a slow machine
+
+test("time: the longest line that is read costs a few seconds at most, in every tool", async () => {
+  for (const [name, line] of Object.entries(HOSTILE)) {
+    assert.ok(line.length <= MAX_READ, `${name}: ${line.length}`);
+    for (const tool of ["Bash", "PowerShell", "Monitor"]) {
+      // 100000 is asked for; the bound brings it down to 16000.
+      const host = await setup(MODULE, { maxCommandChars: 100000 });
+      const started = performance.now();
+      await callTool(host, tool, line);
+      const took = performance.now() - started;
+      assert.ok(took < TIME_BUDGET_MS, `${tool} / ${name}: ${Math.round(took)} ms`);
+    }
+  }
+});
+
+test("time: a line over 16000 characters is held without being read, whatever the setting asks", async () => {
+  for (const asked of [100000, 1e9, Infinity, 16000]) {
+    const r = await outcome("Bash", `${"1".repeat(MAX_READ)}x`, { options: { maxCommandChars: asked } });
+    assert.equal(r.how, "held", `setting ${asked}`);
+    assert.match(r.host.asked[0].question, /a very long command/);
+  }
+  // At the limit the line is read: harmless text runs.
+  const r = await outcome("Bash", "1".repeat(MAX_READ), { options: { maxCommandChars: 100000 } });
+  assert.equal(r.how, "pass");
+});
