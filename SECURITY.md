@@ -6,7 +6,7 @@ Holdpane is a safety net in front of risky shell commands. It is not a permissio
 
 Please report it privately if:
 
-- a command that Holdpane should hold runs anyway, or runs after you pressed Cancel, interrupted the turn, or let the 10 minutes pass;
+- a command that Holdpane should hold runs anyway, or runs after you pressed Cancel, interrupted the turn, or let the wait time pass;
 - Holdpane itself fails and the command is not refused (a missing `.catch`, an exception that lets the call through);
 - measuring runs something it should not (a project's own tool, a script from the folder, a network path);
 - a crafted command line, path or file name makes Holdpane run code, hang, or show a wrong "Would" line that hides what the command deletes.
