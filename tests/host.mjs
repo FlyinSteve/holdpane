@@ -69,19 +69,19 @@ export function makeHost(overrides = {}) {
 
   const defaultRun = async (argv, init) => {
     if (argv[0] === "bash" && argv[1] === "-c" && argv[3] === "holdpane") {
-      // The rm measuring: "files bytes found targets", then the files.
+      // The rm measuring: "files bytes found targets unsure bad", then the files.
       const targets = argv.slice(4);
       const found = targets.filter((t) => host.exists.has(t)).length;
       if (found === 0) {
-        return { exitCode: 0, stdout: `0 0 0 ${targets.length}\n`, stderr: "" };
+        return { exitCode: 0, stdout: `0 0 0 ${targets.length} 0 0\n`, stderr: "" };
       }
-      return { exitCode: 0, stdout: `${found} ${found * 1024} ${found} ${targets.length}\n${targets.filter((t) => host.exists.has(t)).map((t) => `./${t}`).join("\n")}\n`, stderr: "" };
+      return { exitCode: 0, stdout: `${found} ${found * 1024} ${found} ${targets.length} 0 0\n${targets.filter((t) => host.exists.has(t)).map((t) => `./${t}`).join("\n")}\n`, stderr: "" };
     }
     if (argv[0] === "pwsh" && init?.stdin !== undefined) {
-      // The PowerShell measuring: "files bytes found links bad seen".
+      // The PowerShell measuring: "files bytes found links bad seen unsure".
       const targets = JSON.parse(init.stdin).t ?? [];
       const found = targets.filter((t) => host.exists.has(t.p)).length;
-      return { exitCode: 0, stdout: `${found} ${found * 1024} ${found} 0 0 ${targets.length}\n`, stderr: "" };
+      return { exitCode: 0, stdout: `${found} ${found * 1024} ${found} 0 0 ${targets.length} 0\n`, stderr: "" };
     }
     return { exitCode: 0, stdout: "ok\n", stderr: "" };
   };

@@ -109,7 +109,8 @@ const MAY_PASS = [
   ["Bash", "rm --recursive --force nothere"],
   ["Bash", "  rm -rf nothere  "],
   ["Bash", "rm -rf build_2.x/out-dir"],
-  ["Monitor", "rm -rf nothere"],
+  ["Bash", "\nrm -rf nothere\n"],
+  ["Bash", "rm --recurs --forc nothere"],
   ["PowerShell", "Remove-Item -Recurse -Force nothere"],
   ["PowerShell", "remove-item -recurse -force nothere"],
   ["PowerShell", "Remove-Item -r -fo nothere"],
@@ -120,6 +121,7 @@ const MAY_PASS = [
   ["PowerShell", "Remove-Item -Recurse -Force nothere -ErrorAction SilentlyContinue"],
   ["PowerShell", "Remove-Item -Recurse -Force nothere -Include foo"],
   ["PowerShell", "rd -Recurse nothere/sub"],
+  ["PowerShell", "Remove-Item -Recurse -Force nothere\r\n"],
 ];
 
 test("rule K: commands the reviews got through are held, even if the measuring says nothing is there", async () => {
@@ -155,21 +157,26 @@ test("rule K: a target that exists is held", async () => {
 // A measuring that did not complete cleanly never counts as "nothing found" (review Codex H1).
 const BAD_BASH = {
   "exit 1 with text instead of numbers": { exitCode: 1, stdout: "bash: boom\n", stderr: "" },
-  "exit 1 and a clean-looking result": { exitCode: 1, stdout: "0 0 0 1\n", stderr: "" },
+  "exit 1 and a clean-looking result": { exitCode: 1, stdout: "0 0 0 1 0 0\n", stderr: "" },
   "exit 0 and no output": { exitCode: 0, stdout: "", stderr: "" },
   "a header without the target count": { exitCode: 0, stdout: "0 0 0\n", stderr: "" },
-  "a header with NaN": { exitCode: 0, stdout: "0 0 x 1\n", stderr: "" },
-  "saw fewer targets than asked": { exitCode: 0, stdout: "0 0 0 0\n", stderr: "" },
-  "saw more targets than asked": { exitCode: 0, stdout: "0 0 0 2\n", stderr: "" },
-  "an extra field": { exitCode: 0, stdout: "0 0 0 1 7\n", stderr: "" },
+  "an old header without unsure and bad": { exitCode: 0, stdout: "0 0 0 1\n", stderr: "" },
+  "a header with NaN": { exitCode: 0, stdout: "0 0 x 1 0 0\n", stderr: "" },
+  "saw fewer targets than asked": { exitCode: 0, stdout: "0 0 0 0 0 0\n", stderr: "" },
+  "saw more targets than asked": { exitCode: 0, stdout: "0 0 0 2 0 0\n", stderr: "" },
+  "an extra field": { exitCode: 0, stdout: "0 0 0 1 0 0 7\n", stderr: "" },
+  "a target that may exist (a folder above it can't be read)": { exitCode: 0, stdout: "0 0 0 1 1 0\n", stderr: "" },
+  "a counting error": { exitCode: 0, stdout: "0 0 0 1 0 1\n", stderr: "" },
 };
 const BAD_PS = {
   "exit 1 with text instead of numbers": { exitCode: 1, stdout: "boom\n", stderr: "" },
-  "exit 1 and a clean-looking result": { exitCode: 1, stdout: "0 0 0 0 0 1\n", stderr: "" },
+  "exit 1 and a clean-looking result": { exitCode: 1, stdout: "0 0 0 0 0 1 0\n", stderr: "" },
   "exit 0 and no output": { exitCode: 0, stdout: "", stderr: "" },
   "an old header without bad and seen": { exitCode: 0, stdout: "0 0 0 0\n", stderr: "" },
-  "an error that was not path-not-found (bad 1)": { exitCode: 0, stdout: "0 0 0 0 1 1\n", stderr: "" },
-  "saw fewer targets than asked": { exitCode: 0, stdout: "0 0 0 0 0 0\n", stderr: "" },
+  "an old header without unsure": { exitCode: 0, stdout: "0 0 0 0 0 1\n", stderr: "" },
+  "an error that was not path-not-found (bad 1)": { exitCode: 0, stdout: "0 0 0 0 1 1 0\n", stderr: "" },
+  "a target that may exist (a folder above it can't be listed)": { exitCode: 0, stdout: "0 0 0 0 0 1 1\n", stderr: "" },
+  "saw fewer targets than asked": { exitCode: 0, stdout: "0 0 0 0 0 0 0\n", stderr: "" },
   "a null line with an error text": { exitCode: 0, stdout: "$null\n", stderr: "Cannot bind" },
 };
 
@@ -179,6 +186,7 @@ test("rule K: a measuring that fails or is incomplete holds the command (Bash)",
       const run = async (argv, init, host, def) => (argv[0] === "bash" && argv[3] === "holdpane" ? answer : def(argv, init));
       const r = await outcome(tool, command, { overrides: { run } });
       assert.equal(r.how, "held", `${tool} ${what}`);
+      assert.doesNotMatch(r.host.asked[0].question, /nothing/, `${tool} ${what}`);
     }
   }
 });
@@ -188,6 +196,7 @@ test("rule K: a measuring that fails or is incomplete holds the command (PowerSh
     const run = async (argv, init, host, def) => (argv[0] === "pwsh" && init?.stdin !== undefined ? answer : def(argv, init));
     const r = await outcome("PowerShell", "Remove-Item -Recurse -Force nothere", { overrides: { run } });
     assert.equal(r.how, "held", what);
+    assert.doesNotMatch(r.host.asked[0].question, /nothing/, what);
   }
 });
 
@@ -211,9 +220,9 @@ test("PowerShell with no path named is not reported as a pipeline", async () => 
 
 // ---- Time: reading a hostile command line ------------------------------------------------------
 //
-// Some patterns on a long line cost time that grows with the square of its length (the reviews
-// found 14 to 30 seconds at 100000 characters). The host gives a hook 10 seconds of its own time,
-// so the longest line that is read is limited to 16000 characters, where these take about a second.
+// Some patterns on a long line used to cost time that grew with the square of its length (the
+// reviews found 14 to 30 seconds at 100000 characters). The reading is linear now; the host gives a
+// hook 10 seconds of its own time, and the longest line that is read stays limited to 16000 characters.
 
 const MAX_READ = 16000;
 const HOSTILE = {
@@ -475,7 +484,7 @@ test("question: the text is short, ends in a question mark and sets the command 
   const { question } = host.asked[0];
   assert.ok(question.length <= 1000, `question has ${question.length} characters`);
   assert.match(question, /\n\nCommand:\n.+\n\nRun it\?$/s);
-  assert.match(question, / …/); // cut, and says so
+  assert.match(question, / … \(\d+ more characters\)/); // cut, and says how much
   // A short command keeps its whole text.
   const short = await setup(MODULE, {}, { surfaces: [], exists: new Set(["src"]) });
   await callTool(short, "Bash", "rm -rf src");
@@ -531,4 +540,343 @@ test("errors: a hook that fails refuses in its place, with a text that does not 
   assert.equal(r.ran, false);
   assert.match(r.deny, /unexpected error/);
   assert.doesNotMatch(r.deny, /before it could check/);
+});
+
+// ---- Security review of 0.3.5: the fixes, each with its regression test --------------------------
+//
+// R1 to R8 are the findings of the two security reviews that were chosen for fixing. A character
+// that is hard to see is written with String.fromCharCode, so the source shows which one it is.
+
+const ch = (code) => String.fromCharCode(code);
+const NBSP = ch(0x00a0);
+// Unicode spaces that JavaScript's trim() and \s remove, but Bash reads as part of a word.
+const UNICODE_SPACES = [0x00a0, 0x1680, 0x2000, 0x2002, 0x2003, 0x2007, 0x2009, 0x200a, 0x202f, 0x205f, 0x3000, 0xfeff, 0x2028].map(ch);
+
+test("R1: a Unicode space at the start, inside or at the end of a word is held, and the text says nothing about nothing", async () => {
+  for (const space of UNICODE_SPACES) {
+    const code = space.charCodeAt(0).toString(16);
+    for (const command of [`rm -rf nothere${space}`, `rm -rf ${space}nothere`, `rm -rf no${space}there`, `${space}rm -rf nothere`, `rm${space}-rf nothere`, `rm -rf${space}nothere`, `rm -rf nothere ${space}`]) {
+      const r = await outcome("Bash", command);
+      assert.equal(r.ran, false, `U+${code}: ${JSON.stringify(command)} was let through`);
+      if (r.host.asked.length > 0) {
+        assert.doesNotMatch(r.host.asked[0].question, /nothing/, `U+${code}: ${JSON.stringify(command)}`);
+      }
+    }
+    const ps = await outcome("PowerShell", `Remove-Item -Recurse -Force nothere${space}`);
+    assert.equal(ps.ran, false, `PowerShell U+${code}`);
+  }
+  // NEL is no white space to JavaScript either: the name keeps it, and the line is not plain.
+  assert.equal((await outcome("Bash", `rm -rf nothere${ch(0x85)}`)).ran, false);
+  // A carriage return is part of a word in Bash, so it is held there; PowerShell reads it as a line break.
+  assert.equal((await outcome("Bash", "rm -rf nothere\r")).ran, false);
+  assert.equal((await outcome("Bash", "rm -rf nothere\r\n")).ran, false);
+});
+
+test("R1: the real-world case of the review, rm -rf on a name that ends in a no-break space, is held and not called nothing", async () => {
+  const host = await setup(MODULE, {}, { surfaces: [] });
+  const r = await callTool(host, "Bash", `rm -rf build${NBSP}`);
+  assert.equal(r.ran, false);
+  assert.equal(host.asked.length, 1);
+  assert.doesNotMatch(host.asked[0].question, /nothing/);
+  assert.match(host.asked[0].question, /could not measure/);
+});
+
+test("R2: -WhatIf counts only when it is surely on; any other value is risky", async () => {
+  for (const value of ["(1-1)", "$x", "0", "$false", "false", "$null", "''", "@()", "(Get-Date)", "yes"]) {
+    const r = await outcome("PowerShell", `Remove-Item -Recurse -Force -WhatIf:${value} src`, { overrides: { exists: new Set(["src"]) } });
+    assert.equal(r.how, "held", `-WhatIf:${value}`);
+  }
+  for (const value of ["", ":$true", ":true", ":1", ":TRUE", ":$True"]) {
+    const r = await outcome("PowerShell", `Remove-Item -Recurse -Force -WhatIf${value} src`, { overrides: { exists: new Set(["src"]) } });
+    assert.equal(r.how, "pass", `-WhatIf${value} only shows what would happen`);
+  }
+});
+
+test("R2: a Bash line continuation joins the words without a space, as Bash does", async () => {
+  for (const command of ["r\\\nm -rf src", "rm -r\\\nf src", "r\\\r\nm -rf src", "sudo r\\\nm -rf src"]) {
+    const r = await outcome("Bash", command, { overrides: { exists: new Set(["src"]) } });
+    assert.equal(r.how, "held", JSON.stringify(command));
+  }
+});
+
+test("R2: an abbreviated long option of rm counts as the option it starts; an unknown one counts as risky", async () => {
+  for (const command of ["rm --recurs --forc src", "rm --rec src", "rm --r src", "rm --fo src", "rm --f src", "rm --recursive=x src", "rm --frobnicate src", "rm --Recursive src"]) {
+    const r = await outcome("Bash", command, { overrides: { exists: new Set(["src"]) } });
+    assert.equal(r.how, "held", command);
+  }
+  for (const command of ["rm --verbose src", "rm --interactive src", "rm --dir src", "rm --no-preserve-root src", "rm -- src"]) {
+    const r = await outcome("Bash", command, { overrides: { exists: new Set(["src"]) } });
+    assert.equal(r.how, "pass", `${command} neither recurses nor forces`);
+  }
+});
+
+test("R2: a risky Monitor command always gets the pane, even when nothing is found", async () => {
+  for (const command of ["rm -rf nothere", "rm -r nothere", "rm -rf nothere src2"]) {
+    const r = await outcome("Monitor", command, { overrides: { surfaces: ["terminal"] } });
+    assert.equal(r.how, "held", command);
+    assert.equal(r.host.opened.length, 1, command);
+  }
+  // Its shell is not known, so a search that found nothing is not called nothing.
+  const asked = await outcome("Monitor", "rm -rf nothere");
+  assert.doesNotMatch(asked.host.asked[0].question, /nothing/);
+});
+
+test("R3: a call that waited behind another one ends before its budget of 19 minutes, with a refusal that says why", async () => {
+  const host = await setup(MODULE, { holdMinutes: 15 }, { surfaces: ["terminal"], exists: new Set(["src"]) });
+  let b = null;
+  let entered = null;
+  let cancelled = false;
+  let endedAt = null;
+  host.sleepHook = (h) => {
+    if (b === null) {
+      // B comes while the pane of A is open, in A's first pause.
+      entered = h.now;
+      b = callTool(h, "Bash", "rm -rf src").then((r) => {
+        endedAt = h.now;
+        return r;
+      });
+    } else if (!cancelled && h.now >= entered + 15 * 60000 - 2000) {
+      // A is cancelled 2 s before B would give up waiting behind it.
+      cancelled = true;
+      h.press("Cancel");
+    }
+  };
+  const ra = await callTool(host, "Bash", "rm -rf src"); // A holds its pane
+  const rb = await b;
+  assert.ok(cancelled);
+  assert.equal(ra.ran, false);
+  assert.match(ra.deny, /pressed Cancel/);
+  assert.equal(rb.ran, false);
+  assert.equal(host.opened.length, 2, "B showed its own pane");
+  assert.match(rb.deny, /at most 19 minutes in all/);
+  const took = endedAt - entered;
+  assert.ok(took <= 19 * 60000 + 1000, `B took ${Math.round(took / 1000)} s`);
+  assert.ok(took >= 19 * 60000 - 1000, `B gave up early, after ${Math.round(took / 1000)} s`);
+});
+
+test("R3: the wait time alone stays the deadline when the budget leaves room for it", async () => {
+  const host = await setup(MODULE, { holdMinutes: 15 }, { surfaces: ["terminal"], exists: new Set(["src"]) });
+  const r = await callTool(host, "Bash", "rm -rf src");
+  assert.equal(r.ran, false);
+  assert.match(r.deny, /no answer within 15 minutes/);
+});
+
+test("R3: shells nested in shells are read at most twice the line in all; deeper ones are held unread", async () => {
+  const deep = `${"pwsh -c ".repeat(3)}${"x".repeat(200)}`;
+  for (const tool of ["Bash", "PowerShell", "Monitor"]) {
+    const r = await outcome(tool, deep);
+    assert.equal(r.how, "held", tool);
+    assert.match(r.host.asked[0].question, /deeply nested/, tool);
+  }
+  // A short nested command stays well within the budget and is read as before.
+  assert.equal((await outcome("Bash", "bash -c \"pwsh -c 'echo hi'\"")).how, "pass");
+  assert.equal((await outcome("Bash", "bash -c \"powershell -Command 'Remove-Item -Recurse -Force src'\"", { overrides: { exists: new Set(["src"]) } })).how, "held");
+});
+
+const OWN_TIME_MS = 3000;
+
+test("R3: nested pwsh -c before a run of closing parentheses, up to 16000 characters, costs under 3 s in every tool", async () => {
+  const timings = [];
+  for (const k of [0, 1, 3, 20, 40, 100]) {
+    const line = `${"pwsh -c ".repeat(k)}${")".repeat(MAX_READ - 8 * k - 1)}x`;
+    assert.equal(line.length, MAX_READ);
+    for (const tool of ["Bash", "PowerShell", "Monitor"]) {
+      const host = await setup(MODULE, { maxCommandChars: MAX_READ });
+      const started = performance.now();
+      await callTool(host, tool, line);
+      const took = performance.now() - started;
+      timings.push(`k=${k} ${tool} ${Math.round(took)} ms`);
+      assert.ok(took < OWN_TIME_MS, `k=${k} ${tool}: ${Math.round(took)} ms`);
+    }
+  }
+  if (process.env.HOLDPANE_TIMINGS) {
+    console.log(timings.join("\n"));
+  }
+});
+
+test("R4: a line with more than one risky part says that only the first was measured, never nothing", async () => {
+  for (const [tool, command] of [["Bash", "rm -rf old_build; rm -rf src"], ["Bash", "rm -rf old_build\nrm -rf src"], ["PowerShell", "Remove-Item -Recurse -Force old_build; Remove-Item -Recurse -Force src"], ["Bash", "git reset --hard && rm -rf src"]]) {
+    const r = await outcome(tool, command, { overrides: { exists: new Set(["src"]) } });
+    assert.equal(r.how, "held", command);
+    const { question } = r.host.asked[0];
+    assert.doesNotMatch(question, /nothing/, command);
+    assert.match(question, /only the first of 2 risky parts was measured/, command);
+  }
+});
+
+test("R4: a held command that is not written plainly is never called nothing", async () => {
+  for (const [tool, command] of [["PowerShell", "cmd /c rd /s /q s^rc"], ["PowerShell", "cmd /c \"rd /s /q old;src\""], ["PowerShell", "cmd /c \"rd /s /q old=src\""], ["Bash", "rm -rf \"sr\"c"], ["Bash", "rm -rf sr\\c"], ["Bash", "rm -rf nothere*"], ["Bash", "sudo rm -rf nothere"], ["Bash", "cd sub && rm -rf nothere"]]) {
+    const r = await outcome(tool, command);
+    assert.equal(r.ran, false, command);
+    const { question } = r.host.asked[0];
+    assert.doesNotMatch(question, /nothing/, `${command}: ${question}`);
+  }
+});
+
+test("R4: a git measuring that fails is not reported as no lost commits", async () => {
+  const run = async (argv, init, host, def) => (argv.includes("log") ? { exitCode: 128, stdout: "", stderr: "fatal: bad revision" } : def(argv, init));
+  const r = await outcome("Bash", "git push --force origin main", { overrides: { run } });
+  assert.equal(r.how, "held");
+  assert.doesNotMatch(r.host.asked[0].question, /drops no commits/);
+  assert.match(r.host.asked[0].question, /could not measure/);
+  const headFails = async (argv, init, host, def) => (argv.includes("--abbrev-ref") ? { exitCode: 128, stdout: "", stderr: "fatal" } : def(argv, init));
+  const h = await outcome("Bash", "git push --force", { overrides: { run: headFails } });
+  assert.match(h.host.asked[0].question, /could not measure/);
+});
+
+test("R4: a forced checkout or switch and git options Holdpane does not follow give scope unknown, and no git runs", async () => {
+  for (const command of ["git checkout -f main", "git switch --discard-changes main", "git switch -f main", "git --git-dir=other/.git reset --hard", "git --work-tree=../x reset --hard", "git -c core.worktree=/x reset --hard", "GIT_DIR=x git reset --hard", "GIT_WORK_TREE=y git clean -fd", "git --bare reset --hard", "git checkout HEAD -- .", "git restore --source=HEAD~3 .", "git restore --staged --worktree ."]) {
+    const r = await outcome("Bash", command);
+    assert.equal(r.how, "held", command);
+    assert.match(r.host.asked[0].question, /scope unknown/, command);
+    assert.ok(!r.host.commands.some((argv) => argv[0] === "git"), `${command}: git ran`);
+  }
+  // What the measuring follows is still measured, with git's optional locks off.
+  for (const command of ["git reset --hard", "git -C sub reset --hard", "git --no-pager reset --hard", "git checkout -- .", "git restore ."]) {
+    const r = await outcome("Bash", command);
+    assert.doesNotMatch(r.host.asked[0].question, /scope unknown/, command);
+    const status = r.host.commands.find((argv) => argv.includes("status"));
+    assert.ok(status !== undefined && status.includes("--no-optional-locks"), `${command}: ${JSON.stringify(status)}`);
+  }
+});
+
+test("R4: control and bidirectional characters show up written out in the question, the pane and the refusal", async () => {
+  const rlo = ch(0x202e);
+  const hidden = [ch(0x202e), ch(0x2066), ch(0x200f), ch(0x1b), ch(0x07), ch(0x9b), ch(0x2028)];
+  for (const c of hidden) {
+    const code = `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
+    const host = await setup(MODULE, {}, { surfaces: [] });
+    const r = await callTool(host, "Bash", `rm -rf${c} a${c}b`);
+    const { question } = host.asked[0];
+    assert.ok(!question.includes(c), `${code} is in the question`);
+    assert.ok(question.includes(code), `${code} is not written out: ${JSON.stringify(question)}`);
+    assert.ok(!r.deny.includes(c), `${code} is in the refusal`);
+  }
+  // The refusal writes out what the label carries from the command.
+  const refused = await setup(MODULE, {}, { surfaces: [] });
+  const rr = await callTool(refused, "Bash", `rm -rf${rlo} x`);
+  assert.ok(!rr.deny.includes(rlo) && rr.deny.includes("\\u202e"), rr.deny);
+  // A line break shows as \n, so a second command on the line can be seen.
+  const lines = await setup(MODULE, {}, { surfaces: [] });
+  await callTool(lines, "PowerShell", "Remove-Item -Recurse -Force src\nWrite-Host done");
+  assert.match(lines.asked[0].question, /src\\nWrite-Host done/);
+  // In the pane: the command, the summary and the file names from the measuring.
+  const name = `report${rlo}fdp.exe`;
+  const pane = await setup(MODULE, SHORT, {
+    surfaces: ["terminal"],
+    run: async (argv, init, host, def) => (argv[3] === "holdpane" ? { exitCode: 0, stdout: `1 10 1 1 0 0\n./src/${name}\n`, stderr: "" } : def(argv, init)),
+  });
+  let drawn = null;
+  pane.sleepHook = (h) => {
+    if (drawn === null && h.opened.length > 0) {
+      drawn = JSON.stringify(h.hooks.hooks.get("ui.render:Pane")(h.$, { requestId: "holdpane" }, () => "next"));
+    }
+  };
+  await callTool(pane, "Bash", `rm -rf src${rlo}x`);
+  assert.ok(drawn !== null);
+  assert.ok(!drawn.includes(rlo), "a bidi override is drawn raw in the pane");
+  assert.ok(drawn.includes("\\\\u202e"), drawn);
+});
+
+test("R4: the question and the pane say how much of a long command they cut", async () => {
+  const command = `rm -rf src ${"x".repeat(2000)}`;
+  const host = await setup(MODULE, SHORT, { surfaces: ["terminal"], exists: new Set(["src"]) });
+  let drawn = null;
+  host.sleepHook = (h) => {
+    if (drawn === null && h.opened.length > 0) {
+      drawn = JSON.stringify(h.hooks.hooks.get("ui.render:Pane")(h.$, { requestId: "holdpane" }, () => "next"));
+    }
+  };
+  const r = await callTool(host, "Bash", command);
+  assert.match(drawn, /more characters\)/);
+  assert.ok(r.deny.length < 1000, `refusal of ${r.deny.length} characters`);
+  const asked = await setup(MODULE, {}, { surfaces: [], exists: new Set(["src"]) });
+  await callTool(asked, "Bash", command);
+  assert.match(asked.asked[0].question, /\(\d+ more characters\)/);
+});
+
+test("R5: a path with :: is not measured, and no measuring program starts", async () => {
+  const isSleep = (argv) => /(^|[\\/])sleep(\.exe)?$/.test(argv[0]);
+  for (const [tool, command] of [
+    ["PowerShell", "Remove-Item -Recurse -Force FileSystem::\\\\host\\s\\x"],
+    ["PowerShell", "Remove-Item -Recurse -Force -LiteralPath Microsoft.PowerShell.Core\\FileSystem::\\\\host\\s\\x"],
+    ["PowerShell", "Set-Location FileSystem::\\\\host\\s; Remove-Item -Recurse -Force x"],
+    ["PowerShell", "cd FileSystem::\\\\host\\s; Remove-Item -Recurse -Force x"],
+    ["PowerShell", "Remove-Item -Recurse -Force FileSystem::C:\\x"],
+    ["PowerShell", "cmd /c rd /s /q FileSystem::\\\\host\\s\\x"],
+    ["Bash", "rm -rf FileSystem::x"],
+    ["Bash", "cd //host/s && rm -rf x"],
+  ]) {
+    const r = await outcome(tool, command);
+    assert.equal(r.how, "held", command);
+    assert.ok(r.host.commands.every(isSleep), `${command}: started ${JSON.stringify(r.host.commands.filter((argv) => !isSleep(argv)))}`);
+    assert.match(r.host.asked[0].question, /network or (?:a )?provider path/, command);
+  }
+});
+
+test("R6: a turn interrupted during a slow measuring before a pass does not run the command", async () => {
+  const controller = new AbortController();
+  const run = async (argv, init, host, def) => {
+    if (argv[3] === "holdpane") {
+      controller.abort(); // the user pressed Esc while the measuring ran
+    }
+    return def(argv, init);
+  };
+  const host = await setup(MODULE, {}, { run });
+  const r = await callTool(host, "Bash", "rm -rf nothere", { signal: controller.signal });
+  assert.equal(r.ran, false);
+  assert.match(r.deny, /interrupted/);
+});
+
+test("R6: a turn interrupted while the clock is read after Proceed does not run the command", async () => {
+  const controller = new AbortController();
+  const host = await setup(MODULE, SHORT, { surfaces: ["terminal"], exists: new Set(["src"]) });
+  const now = host.$.clock.now;
+  host.$.clock.now = async () => {
+    if (host.closed.length > 0) {
+      controller.abort(); // the last clock read, after the pane was closed
+    }
+    return now();
+  };
+  host.sleepHook = (h) => {
+    if (h.opened.length > 0 && h.closed.length === 0) {
+      h.press("Proceed");
+    }
+  };
+  const r = await callTool(host, "Bash", "rm -rf src", { signal: controller.signal });
+  assert.equal(r.ran, false);
+  assert.match(r.deny, /interrupted/);
+});
+
+test("R6: a pass whose hold was taken over during a slow measuring does not run the command", async () => {
+  const host = await setup(MODULE, SHORT, { surfaces: ["terminal"], exists: new Set(["src"]) });
+  let other = null;
+  host.run = async (argv, init, h, def) => {
+    if (argv[3] === "holdpane" && argv[4] === "nothere" && other === null) {
+      h.now += LIMIT_MS + 31000; // the measuring hangs past the wait time and the slack
+      other = callTool(h, "Bash", "rm -rf src"); // another call takes the hold over as stale
+      while (h.opened.length === 0) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+    return def(argv, init);
+  };
+  const r = await callTool(host, "Bash", "rm -rf nothere");
+  assert.equal(r.ran, false);
+  assert.match(r.deny, /took over/);
+  assert.equal((await other).ran, false);
+});
+
+test("R8: a toast that fails after Proceed does not undo the Proceed", async () => {
+  for (const toast of [() => { throw new Error("no screen"); }, () => Promise.reject(new Error("no screen"))]) {
+    const host = await setup(MODULE, SHORT, { surfaces: ["terminal"], exists: new Set(["src"]) });
+    host.$.ui.toast = toast;
+    host.sleepHook = (h) => {
+      if (h.opened.length > 0) {
+        h.press("Proceed");
+      }
+    };
+    const r = await callTool(host, "Bash", "rm -rf src");
+    assert.equal(r.ran, true);
+  }
 });

@@ -41,18 +41,23 @@ const LIST_MAX = 10;
 // bounds live here as well, so a missing or odd value never leaves the hold
 // without a limit.
 const DEFAULT_HOLD_MINUTES = 3;
-// At most 15: Claude Code lets a hook spend 20 minutes in `$` calls on tool.call, and the pane
-// waits in `$.process.run` pauses, so a longer wait could not be kept.
 const HOLD_MINUTES_RANGE = [0.5, 15];
+// Claude Code lets a hook spend 20 minutes in `$` calls on tool.call, and the pane waits in
+// `$.process.run` pauses. A call that first waits behind another held one and then shows its own
+// pane could need twice the wait time, so every call has one budget from its first `$` call:
+// its own deadline is the earlier of "shown + wait time" and "start + 19 minutes".
+const CALL_BUDGET_MS = 19 * 60 * 1000;
 // Longer command lines are held without being read: the reading is where a
-// pathological input could cost time, and no real risky command is this long. The upper
-// bound is what the reading does in a safe time: some patterns on a hostile line cost time
-// that grows with the square of its length (about 1.4 s at 16000 characters, 30 s at 100000;
-// the host gives a hook 10 s of its own time). The test file checks this bound.
+// pathological input could cost time, and no real risky command is this long. The reading is
+// linear in the length of the line, and shells nested in shells (`pwsh -c pwsh -c ...`) may read
+// at most twice the line in all (see classify). Measured on a desktop PC: under 0.1 s for the
+// slowest line found at 16000 characters (the host gives a hook 10 s of its own time). The test
+// file checks this bound.
 const DEFAULT_MAX_COMMAND = 8000;
 const MAX_COMMAND_RANGE = [1000, 16000];
-// git for the measuring: fsmonitor runs a program named in the repository's config.
-const GIT = ["git", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
+// git for the measuring: fsmonitor runs a program named in the repository's config, and
+// --no-optional-locks keeps `git status` from writing a refreshed index.
+const GIT = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
 
 // The call being held, or null. One at a time: Bash calls in a turn run in order.
 let held = null;
@@ -66,7 +71,8 @@ export function register(on, options) {
   applySettings(options);
   on("tool.call", { tool: "Bash" }, async ($, e, next) => hold($, e, next, "bash")).catch(($, e, next) => refuse(e, next));
   on("tool.call", { tool: "PowerShell" }, async ($, e, next) => hold($, e, next, "ps")).catch(($, e, next) => refuse(e, next));
-  // Monitor runs a shell command too; which shell is not known here, so it is read as both.
+  // Monitor runs a shell command too; which shell is not known here, so it is read as both, and a
+  // risky Monitor command always gets the pane (canPass is not used for it).
   on("tool.call", { tool: "Monitor" }, async ($, e, next) => hold($, e, next, "any")).catch(($, e, next) => refuse(e, next));
 
   on("ui.render", { component: "Pane" }, ($, e, next) => {
@@ -131,34 +137,46 @@ const SIMPLE_VALUE = /^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/;
 const SIMPLE_OPTION_BASH = /^--?[A-Za-z][A-Za-z-]*$/;
 const SIMPLE_OPTION_PS = /^-[A-Za-z]+$/;
 
+// The white space a plain line may have at its start and end. Bash reads a carriage return as part
+// of a word, so only PowerShell may have one there. Between the words only a space or a tab counts.
+const PLAIN_EDGE = { bash: " \t\n", ps: " \t\r\n" };
+const PLAIN_CORE = /^[!-~]+(?:[ \t]+[!-~]+)*$/; // printable ASCII words, split by spaces or tabs only
+
 /**
- * The one place that lets a risky command through without a pane (the rule: a `rm` or
- * `Remove-Item` whose targets do not exist has nothing to lose). It says yes only when
- * all of this holds, and every other case is held:
- *  - the measuring is complete: it found nothing for every target (`report.nothing`,
- *    which the measuring sets only for a clean run with a well-formed result);
- *  - the raw command text is `rm` (in PowerShell also its aliases) directly, then options
- *    and targets made of simple characters only (see SIMPLE_TARGET), so there is no
- *    redirect, no second command, no nesting (`sudo`, `bash -c`, `cmd /c`, `xargs`, ...)
- *    and nothing the shell could expand to a different name than the one measured;
- *  - the targets read from those words are exactly the ones that were measured.
- * `shell` is "bash", "ps" or "any" (Monitor: the shell is not known, so the Bash rule).
+ * Whether the whole command line, exactly as written, is a plain `rm` (in PowerShell `Remove-Item`
+ * or one of its aliases): the command, then options and targets made of simple characters only
+ * (see SIMPLE_TARGET), separated by ASCII spaces or tabs. Returns the targets as written, or null
+ * when the line is anything else. The text is not trimmed with JavaScript's idea of white space:
+ * Bash reads a no-break space or an em space as part of a name, so such a line is not plain.
+ * Plain means: no redirect, no second command, no nesting (`sudo`, `bash -c`, `cmd /c`, ...) and
+ * nothing the shell could read as a different name than the one Holdpane measured.
  */
-function canPass(text, shell, risk, report) {
-  const asPs = shell === "ps";
-  if (report === null || report.nothing !== true || risk.kind !== "rm" || risk.piped === true || risk.unmeasurable === true || (risk.dir ?? null) !== null || risk.shell !== (asPs ? "ps" : "bash")) {
-    return false;
+function isPlain(text, shell) {
+  const s = String(text);
+  const edge = shell === "ps" ? PLAIN_EDGE.ps : PLAIN_EDGE.bash;
+  let start = 0;
+  let end = s.length;
+  while (start < end && edge.includes(s[start])) {
+    start += 1;
   }
-  const words = String(text).trim().split(/[ \t]+/);
+  while (end > start && edge.includes(s[end - 1])) {
+    end -= 1;
+  }
+  const core = s.slice(start, end);
+  if (!PLAIN_CORE.test(core)) {
+    return null;
+  }
+  const asPs = shell === "ps";
+  const words = core.split(/[ \t]+/);
   if (asPs ? !PS_REMOVE.has(words[0].toLowerCase()) : words[0] !== "rm") {
-    return false;
+    return null;
   }
   const targets = [];
   for (let i = 1; i < words.length; i += 1) {
     const word = words[i];
     if (!(asPs ? SIMPLE_OPTION_PS : SIMPLE_OPTION_BASH).test(word)) {
       if (!SIMPLE_TARGET.test(word)) {
-        return false;
+        return null;
       }
       targets.push(word);
       continue;
@@ -171,15 +189,41 @@ function canPass(text, shell, risk, report) {
     if (isParam(name, "path", 2) || isParam(name, "literalpath", 1)) {
       i += 1;
       if (!SIMPLE_TARGET.test(words[i] ?? "")) {
-        return false;
+        return null;
       }
       targets.push(words[i]);
     } else if (!isParam(name, "recurse", 1) && !isParam(name, "force", 2) && !isParam(name, "whatif", 2) && PS_VALUE_PARAMS.some((n) => n.startsWith(name))) {
       i += 1;
       if (!SIMPLE_VALUE.test(words[i] ?? "")) {
-        return false;
+        return null;
       }
     }
+  }
+  return targets;
+}
+
+/**
+ * The one place that lets a risky command through without a pane (the rule: a `rm` or
+ * `Remove-Item` whose targets do not exist has nothing to lose). It says yes only when
+ * all of this holds, and every other case is held:
+ *  - the tool is Bash or PowerShell; a Monitor command always gets the pane, because the
+ *    shell it runs in is not known here;
+ *  - the measuring is complete: it found nothing for every target (`report.nothing`,
+ *    which the measuring sets only for a clean run with a well-formed result);
+ *  - the whole raw command text is plain (see isPlain);
+ *  - the targets read from those words are exactly the ones that were measured. There may
+ *    be several; each one must be plain and found missing.
+ */
+function canPass(text, shell, risk, report) {
+  if (shell !== "bash" && shell !== "ps") {
+    return false;
+  }
+  if (report === null || report.nothing !== true || risk.kind !== "rm" || risk.piped === true || risk.unmeasurable === true || (risk.dir ?? null) !== null || risk.shell !== shell) {
+    return false;
+  }
+  const targets = isPlain(text, shell);
+  if (targets === null) {
+    return false;
   }
   const measured = risk.targets.map((t) => (typeof t === "string" ? t : t.p));
   return targets.length > 0 && targets.length === measured.length && targets.every((t, i) => t === measured[i]);
@@ -193,16 +237,35 @@ const ASK_CANCEL = "Cancel";
 const ASK_PROCEED = "Proceed (run it)";
 const ASK_MAX_CHARS = 1000;
 
-/** `text` cut to `max` characters, with an ellipsis when it was longer. */
+// Characters that would hide or rearrange text in the pane, the question or the refusal: control
+// characters (C0 and C1, tab excepted), line and paragraph separators, and the bidirectional marks,
+// embeddings, overrides and isolates. They are shown as \uXXXX (a line break as \n, \r).
+const HIDDEN_CHARS = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+
+/** `text` with every hidden character written out, so a name or a command shows what it really holds. */
+function visible(text) {
+  return String(text).replace(HIDDEN_CHARS, (c) => (c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
+}
+
+/** `text` cut to `max` characters, saying how many were cut. A surrogate pair is not split. */
 function clip(text, max) {
   const s = String(text);
-  return s.length > max ? `${s.slice(0, max)} …` : s;
+  if (s.length <= max) {
+    return s;
+  }
+  const cut = /[\ud800-\udbff]/.test(s[max - 1]) ? max - 1 : max;
+  return `${s.slice(0, cut)} … (${s.length - cut} more characters)`;
+}
+
+/** Text from the command or the measuring as it may be shown: hidden characters written out, then cut. */
+function shown(text, max) {
+  return clip(visible(text), max);
 }
 
 /** The question: what the command would do, the command set apart on its own lines, and the ask; under ASK_MAX_CHARS. */
 function questionText(mine) {
-  const note = mine.report.note ? ` ${clip(mine.report.note, 300)}` : "";
-  return `Holdpane held a command. It would ${clip(mine.report.summary, 300)}.${note}\n\nCommand:\n${clip(mine.command, 240)}\n\nRun it?`;
+  const note = mine.report.note ? ` ${shown(mine.report.note, 280)}` : "";
+  return `Holdpane held a command. It would ${shown(mine.report.summary, 280)}.${note}\n\nCommand:\n${shown(mine.command, 240)}\n\nRun it?`;
 }
 
 /**
@@ -236,18 +299,57 @@ async function askInstead($, mine, signal, stillMine) {
   return outcome;
 }
 
+/** The first risky part of the line and how many risky parts it has; Monitor is read as Bash, then as PowerShell. */
+function classifyLine(text, shell) {
+  for (const as of shell === "any" ? ["bash", "ps"] : [shell]) {
+    const all = [];
+    const risk = classify(text, as, null, all);
+    if (risk !== null) {
+      return { risk, parts: Math.max(1, all.length) };
+    }
+  }
+  return { risk: null, parts: 0 };
+}
+
+/**
+ * The report as it may be shown. "Nothing" is said only where it is known: an `rm` that found no
+ * file says so only when the whole line is plain (see isPlain) and the measuring finished cleanly,
+ * and a line with more than one risky part says that only the first one was measured. For Monitor
+ * the shell is not known, so a search that found nothing is not called nothing either.
+ */
+function honest(report, text, shell, risk, parts) {
+  if (parts > 1) {
+    const note = `The line has ${parts} risky parts. Holdpane measured only the first one, so it can't tell what the whole line would change.`;
+    return report.empty === true
+      ? { ...report, summary: `${risk.label} (only the first of ${parts} risky parts was measured)`, lines: [], more: 0, note }
+      : { ...report, summary: `${report.summary} (only the first of ${parts} risky parts was measured)`, note: `${note} ${report.note ?? ""}`.trim() };
+  }
+  if (report.empty === true && risk.kind === "rm" && !(shell !== "any" && report.nothing === true && isPlain(text, risk.shell) !== null)) {
+    const note = shell === "any"
+      ? "Found no file under these names, but Monitor's shell is not known here, so the names may lead elsewhere when it runs."
+      : report.nothing === true
+      ? "Found no file under these names, but the command is not written plainly, so the shell may read the names differently than Holdpane did."
+      : "Found no file under these names, but the measuring did not finish cleanly (a folder it could not read, for example), so it can't tell what the command would delete.";
+    return { ...report, summary: `${risk.label} (could not measure it)`, lines: [], more: 0, note };
+  }
+  return report;
+}
+
 async function hold($, e, next, shell) {
   const text = String(e.command ?? "");
-  const risk = shell === "any" ? (classify(text, "bash", null) ?? classify(text, "ps", null)) : classify(text, shell, null);
+  const { risk, parts } = classifyLine(text, shell);
   if (risk === null) {
     return next(e);
   }
   const limitMs = holdLimitMs;
+  // The call's budget runs from its first `$` call: the time in the queue, the measuring and the
+  // answer together stay within CALL_BUDGET_MS (the reading above is the hook's own time).
+  const entered = await $.clock.now();
   // One hold at a time. If another risky call is already held (a subagent's,
   // say), wait until it is answered, but no longer than the wait time. `held` is
   // claimed with no await between the check and the claim, so two waiting calls
   // can't both get through.
-  let since = await $.clock.now();
+  let since = entered;
   const waitStart = since;
   while (held !== null) {
     if (next.signal.aborted) {
@@ -265,7 +367,7 @@ async function hold($, e, next, shell) {
   }
   // `deadline` is the one time by which the answer must be in: it is fixed when the pane or
   // the question is shown, and every wait and the last look before `next(e)` use it.
-  const mine = { command: String(e.command), risk, report: null, decision: null, where: "pane", paneOpen: false, since, deadline: null, limitMs, errorText: "" };
+  const mine = { command: text, risk, report: null, decision: null, where: "pane", paneOpen: false, since, deadline: null, cut: false, limitMs, errorText: "", kept: false };
   held = mine;
   const stillMine = () => held === mine;
 
@@ -278,20 +380,28 @@ async function hold($, e, next, shell) {
     // `cd dir &&` or `git -C dir` earlier in the same command line.
     const sessionCwd = await $.session.cwd();
     let cwd = sessionCwd;
+    let away = false; // the folder is a network or provider path: not touched before the answer
     if (risk.dir) {
-      try {
-        cwd = await resolveDir($, sessionCwd, risk.dir, risk.shell);
-      } catch {
-        cwd = null; // no tool to look the folder up with: the pane still opens and says so
+      if (untouchable(risk.dir)) {
+        away = true;
+      } else {
+        try {
+          cwd = await resolveDir($, sessionCwd, risk.dir, risk.shell);
+        } catch {
+          cwd = null; // no tool to look the folder up with: the pane still opens and says so
+        }
       }
     }
-    mine.report = cwd === null
-      ? { summary: `${risk.label} in ${risk.dir}`, lines: [], note: `Couldn't find the folder ${risk.dir}, so I couldn't measure what this would change.` }
-      : await measure($, risk, cwd);
+    const report = away
+      ? { summary: `${risk.label} in ${risk.dir}`, lines: [], note: `${risk.dir} is a network or provider path. I don't touch those before you answer, so I can't tell what this would change.` }
+      : cwd === null
+        ? { summary: `${risk.label} in ${risk.dir}`, lines: [], note: `Couldn't find the folder ${risk.dir}, so I couldn't measure what this would change.` }
+        : await measure($, risk, cwd);
+    mine.report = honest(report, text, shell, risk, parts);
     summary = mine.report.summary;
 
-    if (canPass(text, shell, risk, mine.report)) {
-      // Nothing to lose (see canPass): no hold.
+    if (canPass(text, shell, risk, report)) {
+      // Nothing to lose (see canPass): no hold. The last look before `next(e)` is below.
       mine.decision = "pass";
     } else if (next.signal.aborted) {
       mine.decision = "interrupted"; // the user interrupted during the measuring: show nothing
@@ -303,18 +413,18 @@ async function hold($, e, next, shell) {
       let ask = surfaces.length === 0;
       if (!ask) {
         try {
-          opened = await $.ui.open({ id: PANE_ID, title: "Holdpane", focus: true, rows: paneRows(mine.report) });
+          opened = await $.ui.open({ id: PANE_ID, title: "Holdpane", focus: true, rows: paneRows(mine.report, text) });
           mine.paneOpen = true;
         } catch (error) {
           ask = true; // the host says nobody could answer a pane: ask in the dialog instead
-          debugLog($, `the pane could not be opened, asking in the question dialog instead: ${String(error?.message ?? error).slice(0, 300)}`);
+          debugLog($, `the pane could not be opened, asking in the question dialog instead: ${visible(String(error?.message ?? error).slice(0, 300))}`);
         }
       }
       if (!ask && !opened.isPlaced && !surfaces.includes("terminal")) {
         // The pane waits unseen: the surfaces that are attached place no panes, and the band
         // above the prompt is drawn only in the terminal. Close it and ask in the dialog.
         ask = true;
-        debugLog($, `the pane was not placed (${String(opened.reason ?? "no reason given").slice(0, 300)}) and there is no terminal for the band, asking in the question dialog instead`);
+        debugLog($, `the pane was not placed (${visible(String(opened.reason ?? "no reason given").slice(0, 300))}) and there is no terminal for the band, asking in the question dialog instead`);
         try {
           await $.ui.close({ id: PANE_ID });
           mine.paneOpen = false;
@@ -323,7 +433,9 @@ async function hold($, e, next, shell) {
         }
       }
       mine.since = await $.clock.now(); // the wait time runs from here, so a waiting call must not take over before that
-      mine.deadline = mine.since + limitMs;
+      // The wait time, but never past the call's budget (a call that waited in the queue has less left).
+      mine.deadline = Math.min(mine.since + limitMs, entered + CALL_BUDGET_MS);
+      mine.cut = mine.deadline < mine.since + limitMs;
       if (next.signal.aborted) {
         mine.decision = "interrupted"; // interrupted while the pane was opening: do not leave a question behind
       } else if (ask) {
@@ -350,17 +462,6 @@ async function hold($, e, next, shell) {
           await pause($);
         }
       }
-      if (mine.decision === "proceed") {
-        // An answer that came in during the last pause is checked against the deadline, the
-        // interruption and the hold before it counts.
-        if (!stillMine()) {
-          mine.decision = "taken";
-        } else if (next.signal.aborted) {
-          mine.decision = "interrupted";
-        } else if ((await $.clock.now()) >= mine.deadline) {
-          mine.decision = "timeout";
-        }
-      }
     }
   } catch (error) {
     mine.errorText = String(error?.message ?? error).slice(0, 200);
@@ -381,6 +482,7 @@ async function hold($, e, next, shell) {
       }
       if (held === mine) {
         held = null;
+        mine.kept = true; // this call held the hold until it let go of it itself
       }
     }
     try {
@@ -390,34 +492,45 @@ async function hold($, e, next, shell) {
     }
   }
 
+  if (decision === "proceed" && (await $.clock.now()) >= mine.deadline) {
+    decision = "timeout"; // an answer that came in during the last pause, past the deadline
+  }
+  // The last look, with no await between it and `next(e)`: closing the pane and reading the clock
+  // took time, and the turn may have been interrupted or the hold taken over meanwhile. Neither an
+  // interrupted turn nor a call that lost its hold runs the command, on any way to `next(e)`.
   if (decision === "pass" || decision === "proceed") {
-    // The last look, right before `next(e)`: closing the pane took time, and the turn may have
-    // been interrupted meanwhile. A late answer or an interrupted turn does not run the command.
     if (next.signal.aborted) {
       decision = "interrupted";
-    } else if (decision === "proceed" && (await $.clock.now()) >= mine.deadline) {
-      decision = "timeout";
+    } else if (!mine.kept) {
+      decision = "taken";
     }
   }
   if (decision === "pass") {
     return next(e);
   }
   if (decision === "proceed") {
-    $.ui.toast("Holdpane: running it");
+    try {
+      // A toast that fails (no screen) must not undo the user's Proceed.
+      Promise.resolve($.ui.toast("Holdpane: running it")).catch(() => {});
+    } catch {
+      // no toast here
+    }
     return next(e);
   }
   const why = {
     cancel: "the user pressed Cancel",
-    timeout: `no answer within ${waitText(limitMs)}`,
+    timeout: mine.cut
+      ? `no answer in time: Holdpane gives a command at most ${waitText(CALL_BUDGET_MS)} in all, and this one first waited ${waitText(mine.since - entered)} behind another held command and for the measuring`
+      : `no answer within ${waitText(limitMs)}`,
     interrupted: "the turn was interrupted",
     taken: "another held command took over before it was answered",
-    error: `Holdpane hit an error while holding it${mine.errorText === "" ? "" : ` (${mine.errorText})`}`,
+    error: `Holdpane hit an error while holding it${mine.errorText === "" ? "" : ` (${visible(mine.errorText)})`}`,
     noask: "the user can't be asked here (this session has no screen and no question dialog, for example claude -p) or the question was dismissed",
   }[decision] ?? "no answer was recorded";
   // After an error or when nobody can be asked, the command was not judged: say so, and who decides.
   const hint = decision === "error" || decision === "noask" || decision === "taken" ? " This is a safety stop, not a judgement of the command. Tell the user what you wanted to run and let them decide." : "";
   return {
-    deny: `Holdpane held this command and did not run it: ${why}. It would have: ${summary}.${hint} Do not retry it unless the user asks you to.`,
+    deny: `Holdpane held this command and did not run it: ${why}. It would have: ${shown(summary, 300)}.${hint} Do not retry it unless the user asks you to.`,
   };
 }
 
@@ -628,8 +741,9 @@ function splitNaively(command, shell) {
 function stripRedirects(segment) {
   let text = segment;
   for (let guard = 0; guard < 50; guard += 1) {
-    // Bounded white space keeps this linear-ish on a line of thousands of spaces.
-    const trimmed = text.replace(/\s{0,64}(?:\d*>>?&?|&>>?|<)\s{0,64}[^\s<>&]+\s{0,64}$/, "").replace(/\s{0,64}&\s{0,64}$/, "");
+    // Bounded white space and digits keep this linear on a line of thousands of spaces or digits
+    // (a file descriptor has a few digits; a longer number is left in place and read as a word).
+    const trimmed = text.replace(/\s{0,64}(?:\d{0,9}>>?&?|&>>?|<)\s{0,64}[^\s<>&]+\s{0,64}$/, "").replace(/\s{0,64}&\s{0,64}$/, "");
     if (trimmed === text) {
       break;
     }
@@ -658,70 +772,170 @@ function joinDir(dir, arg) {
   return dir ? `${dir}/${arg}` : arg;
 }
 
-/** The first risky segment of a shell command, or null. `shell` is "bash" or "ps". */
-function classify(command, shell, startDir) {
-  if (command.length > maxCommand) {
-    return opaque(shell, "a very long command", `The command line has ${command.length} characters. Commands over ${maxCommand} are held without being read, so I can't tell what this does. (The limit is the setting maxCommandChars.)`, startDir);
+// What the reading of one line may still read, shared by the nested calls of classify (a shell
+// inside a shell reads its text again). null when no line is being read.
+let readBudget = null;
+
+/**
+ * The first risky segment of a shell command, or null. `shell` is "bash" or "ps". If `collect` is
+ * an array, the scan goes on past the first risk and puts every risky segment of the line in it
+ * (a nested shell counts as one), so the pane can say how many risky parts the line has.
+ * All the nested calls for one line together read at most twice its length: a line of shells in
+ * shells (`pwsh -c pwsh -c ...`) would otherwise be read once per level. Past that, the line is
+ * held as one that can't be read.
+ */
+function classify(command, shell, startDir, collect = null) {
+  const top = readBudget === null;
+  if (top) {
+    readBudget = { left: 2 * command.length };
   }
-  // PowerShell reads en and em dashes as a hyphen in front of a parameter.
-  const text = shell === "ps" ? command.replace(/[–—―]/g, "-") : command;
-  // A line continuation joins the lines before the command is cut apart.
-  const joined = shell === "ps" ? text.replace(/`\r?\n/g, " ") : text.replace(/\\\r?\n/g, " ");
-  const { parts, open } = splitCommand(joined, shell);
-  const risk = scanSegments(parts, shell, startDir);
-  if (risk !== null || !open) {
-    return risk;
+  try {
+    readBudget.left -= command.length;
+    if (readBudget.left < 0) {
+      return opaque(shell, "a deeply nested command", "The command runs shells inside shells (bash -c, powershell -Command, cmd /c, ...) deeper than Holdpane reads, so I can't tell what this does.", startDir);
+    }
+    if (command.length > maxCommand) {
+      return opaque(shell, "a very long command", `The command line has ${command.length} characters. Commands over ${maxCommand} are held without being read, so I can't tell what this does. (The limit is the setting maxCommandChars.)`, startDir);
+    }
+    // PowerShell reads en and em dashes as a hyphen in front of a parameter.
+    const text = shell === "ps" ? command.replace(/[–—―]/g, "-") : command;
+    // A line continuation joins the lines before the command is cut apart. Bash removes a
+    // backslash and the line break after it, with no space in their place (r, backslash, line break, m is `rm`).
+    const joined = shell === "ps" ? text.replace(/`\r?\n/g, " ") : text.replace(/\\\r?\n/g, "");
+    const { parts, open } = splitCommand(joined, shell);
+    const risk = scanSegments(parts, shell, startDir, collect);
+    if (risk !== null || !open) {
+      return risk;
+    }
+    // A quote was never closed: the scan lost track (a quote inside a $( ) heredoc, say).
+    // Read the line again without regard to quotes, so nothing hides behind the lost quote.
+    return scanSegments(splitNaively(joined, shell), shell, startDir, collect);
+  } finally {
+    if (top) {
+      readBudget = null;
+    }
   }
-  // A quote was never closed: the scan lost track (a quote inside a $( ) heredoc, say).
-  // Read the line again without regard to quotes, so nothing hides behind the lost quote.
-  return scanSegments(splitNaively(joined, shell), shell, startDir);
 }
 
-/** The first risky one of the segments, following cd, pushd and popd; null if none. */
-function scanSegments(segments, shell, startDir) {
+/** `text` without a run of the `chars` at its very end and the white space before that run: /\s*[chars]+$/ in linear time. */
+function cutTail(text, chars) {
+  let end = text.length;
+  while (end > 0 && chars.includes(text[end - 1])) {
+    end -= 1;
+  }
+  if (end === text.length) {
+    return text;
+  }
+  while (end > 0 && /\s/.test(text[end - 1])) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+/** How many `ch` end `text` once its trailing white space is left out: the length of /\)+\s*$/ without the space, in linear time. */
+function countTail(text, ch) {
+  let end = text.length;
+  while (end > 0 && /\s/.test(text[end - 1])) {
+    end -= 1;
+  }
+  let n = 0;
+  while (end > 0 && text[end - 1] === ch) {
+    end -= 1;
+    n += 1;
+  }
+  return n;
+}
+
+/** The first risky one of the segments, following cd, pushd and popd; null if none. With `collect`, every risky one is put in it. */
+function scanSegments(segments, shell, startDir, collect = null) {
   let dir = startDir; // where a `cd` earlier on the line moved to; null means the session folder
   const scopes = []; // dir to restore when a ( subshell ) closes
   const pushed = []; // pushd stack, for popd
+  let first = null;
   for (const raw of segments) {
     const opens = (raw.match(/^\s*\(+/)?.[0].trim().length) ?? 0;
-    const closes = (stripRedirects(raw).match(/\)+\s*$/)?.[0].trim().length) ?? 0;
+    const closes = countTail(stripRedirects(raw), ")");
     for (let k = 0; k < opens; k += 1) {
       scopes.push(dir);
     }
     const risk = shell === "ps" ? classifyPsSegment(raw, dir, pushed) : classifySegment(raw, dir, pushed);
     if (risk !== null && risk.cd === undefined) {
-      return risk;
-    }
-    if (risk !== null) {
+      if (collect === null) {
+        return risk;
+      }
+      collect.push(risk);
+      first = first ?? risk;
+    } else if (risk !== null) {
       dir = risk.cd; // a cd, pushd or popd moved the folder
     }
     for (let k = 0; k < closes && scopes.length > 0; k += 1) {
       dir = scopes.pop(); // a cd inside ( ... ) doesn't outlive it
     }
   }
-  return null;
+  return first;
 }
 
 // Words that can come before the real command without changing what it does.
 const PREFIXES = new Set(["command", "exec", "env", "nohup", "time", "then", "do", "else", "!"]);
 
-/** Whether the flags of an `rm` make it recursive, forced, or both. */
+// The long options of GNU rm that neither recurse nor force. rm takes any unambiguous start of a
+// long option (`--rec`, `--forc`), so a start is read as every option it could be the start of.
+const RM_LONG_HARMLESS = ["interactive", "one-file-system", "no-preserve-root", "preserve-root", "dir", "verbose", "help", "version"];
+
+/**
+ * Whether the flags of an `rm` make it recursive, forced, or both. A long option counts as
+ * --recursive or --force if it is a start of that name (`--r`, `--recurs`, `--fo`); one that is
+ * the start of no known option is taken as recursive, since rm's options are not all known here.
+ */
 function rmFlags(flags) {
-  return {
-    recursive: flags.some((f) => f === "--recursive" || (/^-[^-]/.test(f) && /[rR]/.test(f))),
-    force: flags.some((f) => f === "--force" || (/^-[^-]/.test(f) && f.includes("f"))),
-  };
+  let recursive = false;
+  let force = false;
+  for (const f of flags) {
+    if (f.startsWith("--")) {
+      const name = f.slice(2).replace(/=[^]*$/, "").toLowerCase();
+      if (name === "") {
+        continue; // `--` ends the options
+      }
+      recursive = recursive || "recursive".startsWith(name);
+      force = force || "force".startsWith(name);
+      if (!"recursive".startsWith(name) && !"force".startsWith(name) && !RM_LONG_HARMLESS.some((o) => o.startsWith(name))) {
+        recursive = true; // in doubt, risky
+      }
+    } else if (/^-[^-]/.test(f)) {
+      recursive = recursive || /[rR]/.test(f);
+      force = force || f.includes("f");
+    }
+  }
+  return { recursive, force };
 }
 
-/** A git risk for `git args...` run in `dir`, or null. Git's own options come first; -C moves where it runs. */
-function classifyGit(args, dir) {
+// git's own options that change neither the repository nor the work tree it acts on. -C moves
+// where it runs and is followed; any other option before the subcommand (`--git-dir`,
+// `--work-tree`, `-c core.worktree=...`, `--bare`, ...) makes the scope unknown.
+const GIT_GLOBAL_HARMLESS = new Set(["--no-pager", "-p", "--paginate", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-replace-objects", "--no-advice"]);
+// The words of `git checkout -- .` and `git restore .` whose effect the measuring follows exactly.
+const GIT_CHECKOUT_PLAIN = { checkout: new Set(["--", ".", "-q", "--quiet"]), restore: new Set(["--", ".", "-q", "--quiet", "--worktree", "-W"]) };
+
+/**
+ * A git risk for `git args...` run in `dir`, or null. Git's own options come first; -C moves where it
+ * runs. `scope: "unknown"` marks a risk whose reach the measuring would get wrong: a global option it
+ * does not follow (or GIT_DIR and the like set in front, `env`), a forced checkout or switch, or a
+ * checkout from another source than the index.
+ */
+function classifyGit(args, dir, env = false) {
   let gitDir = dir;
+  let unknown = env;
   let i = 0;
   while (i < args.length && args[i].startsWith("-")) {
     if (args[i] === "-C" && i + 1 < args.length) {
       gitDir = joinDir(gitDir, args[i + 1]);
       i += 2;
-    } else if ((args[i] === "-c" || args[i] === "--git-dir" || args[i] === "--work-tree" || args[i] === "--namespace") && i + 1 < args.length) {
+      continue;
+    }
+    if (!GIT_GLOBAL_HARMLESS.has(args[i])) {
+      unknown = true;
+    }
+    if ((args[i] === "-c" || args[i] === "--git-dir" || args[i] === "--work-tree" || args[i] === "--namespace" || args[i] === "--config-env" || args[i] === "--exec-path") && i + 1 < args.length) {
       i += 2;
     } else {
       i += 1;
@@ -729,23 +943,26 @@ function classifyGit(args, dir) {
   }
   const sub = args[i];
   const rest = args.slice(i + 1);
+  const scope = unknown ? "unknown" : undefined;
   if (sub === "reset" && rest.includes("--hard")) {
-    return { kind: "git-reset", label: "git reset --hard", args: rest, dir: gitDir };
+    return { kind: "git-reset", label: "git reset --hard", args: rest, dir: gitDir, scope };
   }
   if (sub === "clean") {
-    return { kind: "git-clean", label: "git clean", args: rest, dir: gitDir };
+    return { kind: "git-clean", label: "git clean", args: rest, dir: gitDir, scope };
   }
   // -f may sit in a bundle of short flags (-fu, -uf).
   if (sub === "push" && rest.some((a) => a === "--force" || a.startsWith("--force-with-lease") || /^\+/.test(a) || /^-[a-zA-Z]*f[a-zA-Z]*$/.test(a))) {
-    return { kind: "git-push-force", label: "git push --force", args: rest, dir: gitDir };
+    return { kind: "git-push-force", label: "git push --force", args: rest, dir: gitDir, scope };
   }
   const stagedOnly = sub === "restore" && rest.includes("--staged") && !rest.includes("--worktree") && !rest.includes("-W");
   if ((sub === "checkout" || sub === "restore") && rest.includes(".") && !stagedOnly) {
-    return { kind: "git-checkout", label: `git ${sub} -- .`, args: rest, dir: gitDir };
+    // From another source (`checkout HEAD -- .`, `restore --source`, `--staged --worktree`) it drops more than unstaged changes.
+    const exact = rest.every((a) => GIT_CHECKOUT_PLAIN[sub].has(a));
+    return { kind: "git-checkout", label: `git ${sub} -- .`, args: rest, dir: gitDir, scope: exact ? scope : "unknown" };
   }
-  // checkout -f and switch -f throw away local changes.
+  // checkout -f and switch -f throw away local changes, staged ones too, and change the branch.
   if ((sub === "checkout" && rest.some((a) => a === "-f" || a === "--force")) || (sub === "switch" && rest.some((a) => a === "-f" || a === "--force" || a === "--discard-changes"))) {
-    return { kind: "git-checkout", label: `git ${sub} --force`, args: rest, dir: gitDir };
+    return { kind: "git-checkout", label: `git ${sub} --force`, args: rest, dir: gitDir, scope: "unknown" };
   }
   return null;
 }
@@ -803,8 +1020,11 @@ function classifySegment(segment, dir, pushed) {
   // Redirects at the end go first, so `(cd sub && rm -rf out) > log 2>&1` leaves `rm -rf out`.
   // A closing } is only dropped when the segment opened a { group: in `rm -rf {a,b}` it is part of a path.
   const trimmed = stripRedirects(segment.trim());
-  const words = tokenize(trimmed.replace(/^[({]+\s*/, "").replace(/\s*\)+$/, "").replace(trimmed.startsWith("{") ? /\s*}+$/ : /(?!)/, ""));
+  const inner = cutTail(trimmed.replace(/^[({]+\s*/, ""), ")");
+  const words = tokenize(trimmed.startsWith("{") ? cutTail(inner, "}") : inner);
+  let gitEnv = false; // GIT_DIR=..., GIT_WORK_TREE=... in front move what git acts on
   while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
+    gitEnv = gitEnv || /^GIT_/i.test(words[0]);
     words.shift(); // leading VAR=value
   }
   if (words[0] === "sudo") {
@@ -818,6 +1038,7 @@ function classifySegment(segment, dir, pushed) {
   }
   let prefixed = false;
   while (words.length > 0 && (PREFIXES.has(words[0]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]))) {
+    gitEnv = gitEnv || /^GIT_/i.test(words[0]);
     words.shift();
     prefixed = true;
   }
@@ -878,7 +1099,7 @@ function classifySegment(segment, dir, pushed) {
     }
   }
   if (base === "git") {
-    const risk = classifyGit(args, dir);
+    const risk = classifyGit(args, dir, gitEnv);
     if (risk !== null) {
       return { ...risk, shell: "bash" };
     }
@@ -1008,9 +1229,8 @@ function classifyPsSegment(segment, dir, pushed) {
     .replace(/^\$[\w:.]+\s*=\s*/, "") // $a = $b = cmd
     .replace(/^\[[\w.,[\]\s]+\]\s*/, "") // [void](cmd)
     .replace(/^[&.](?=["'])/, "") // &"git" with no space
-    .replace(/^[({]+\s*/, "")
-    .replace(/\s*[)}]+$/, "");
-  const words = psTokenize(text);
+    .replace(/^[({]+\s*/, "");
+  const words = psTokenize(cutTail(text, ")}"));
   while (words.length > 0 && (words[0].raw === "&" || words[0].raw === ".")) {
     words.shift(); // call operator and dot-sourcing
   }
@@ -1074,7 +1294,8 @@ function classifyPsSegment(segment, dir, pushed) {
         force = enabled;
         flags.push(args[i].raw);
       } else if (isParam(p.name, "whatif", 2)) {
-        whatIf = enabled;
+        // Only a value that is surely true turns -WhatIf on; `-WhatIf:(1-1)` or `-WhatIf:$x` may be false when it runs.
+        whatIf = p.value === undefined || /^(?:\$true|true|1)$/i.test(p.value);
       } else if (isParam(p.name, "path", 2) || isParam(p.name, "literalpath", 1)) {
         const lit = isParam(p.name, "literalpath", 1);
         const parts = p.value !== undefined ? psValueParts(p.value) : (args[i + 1]?.parts ?? []);
@@ -1182,13 +1403,18 @@ function classifyCmd(text, dir) {
 const CD_SCRIPT = `PATH="/usr/bin:$PATH"; unset CDPATH; d="$1"; case "$d" in "~") d="$HOME";; "~/"*) d="$HOME/\${d#\\~/}";; esac; cd -- "$d" 2>/dev/null && { pwd -W 2>/dev/null || pwd -P; }`;
 const PS_CD_SCRIPT = "$ErrorActionPreference='Stop'; $d=([Console]::In.ReadToEnd()|ConvertFrom-Json).d; if($d -eq '~'){$d=$HOME}elseif($d.StartsWith('~/') -or $d.StartsWith('~\\')){$d=Join-Path $HOME $d.Substring(2)}; try{Set-Location -LiteralPath $d; [Uri]::EscapeDataString((Get-Location).ProviderPath)}catch{exit 1}";
 
-/** A \\server\share or //server/share path: even looking at it opens a network connection. */
-function isNetworkPath(p) {
-  return /^(?:\\\\|\/\/)/.test(p);
+/**
+ * A path Holdpane does not touch before the answer: \\server\share and //server/share (even looking
+ * at one opens a network connection), and any path with `::`, PowerShell's provider form
+ * (`FileSystem::\\server\share`, `Microsoft.PowerShell.Core\FileSystem::...`), which can lead to the
+ * network as well and is rare in a delete command.
+ */
+function untouchable(p) {
+  return /^(?:\\\\|\/\/)/.test(p) || p.includes("::");
 }
 
 async function resolveDir($, sessionCwd, dir, shell) {
-  if (dir === "-" || isNetworkPath(dir)) {
+  if (dir === "-" || untouchable(dir)) {
     return null; // `cd -` depends on the shell's history; a network folder is not touched before the answer
   }
   if (shell === "ps") {
@@ -1241,21 +1467,41 @@ function unexpandedReport(risk, targets) {
   };
 }
 
-/** A report for a network path: looking at it would open a connection before you have answered. */
+/** A report for a network or provider path: looking at it could open a connection before you have answered. */
 function networkReport(risk, targets) {
   return {
-    summary: `${risk.label}: the target is on the network`,
+    summary: `${risk.label}: the target is on the network or a provider path`,
     lines: [],
-    note: `Paths: ${targets.join(" ")}. I don't touch network paths before you answer, so I can't tell what this would delete.`,
+    note: `Paths: ${targets.join(" ")}. I don't touch network paths or provider paths (with ::) before you answer, so I can't tell what this would delete.`,
   };
 }
 
 // The paths are passed to bash as arguments, never as source, so nothing in
 // them runs. compgen -G expands a glob without command substitution.
+// Output: "files bytes found targets unsure bad", then up to LIST_MAX files. `unsure` counts the
+// targets that were not found but may exist all the same (a folder above them can't be read);
+// `bad` is 1 when counting met an error (a folder below a target that can't be read).
 const RM_SCRIPT = `
 PATH="/usr/bin:$PATH"  # Git's find and du, not the Windows find
+set -o pipefail
 shopt -s nullglob dotglob
+unset CDPATH
+# Whether a path that was not found surely does not exist: the nearest folder above it that
+# exists can be entered. -e is also false when a folder above the path can't be read.
+gone() {
+  local q=$1
+  while :; do
+    case "$q" in */*) q="\${q%/*}"; [[ -n "$q" ]] || q=/;; *) q=.;; esac
+    if [[ -e "$q" || -L "$q" ]]; then
+      [[ -d "$q" ]] || return 0
+      ( cd -- "$q" ) 2>/dev/null
+      return
+    fi
+    [[ "$q" == / || "$q" == . ]] && return 1
+  done
+}
 paths=()
+unsure=0
 for p in "$@"; do
   case "$p" in [A-Za-z]:?*) p=$(cygpath -u "$p");; esac  # C:\\x or C:/x
   case "$p" in "~"|"~/"*) p="$HOME\${p#\\~}";; esac
@@ -1263,16 +1509,32 @@ for p in "$@"; do
     while IFS= read -r m; do paths+=("$m"); done < <(compgen -G "$p")
   elif [[ -e "$p" || -L "$p" ]]; then
     paths+=("$p")
+  elif ! gone "$p"; then
+    unsure=$(( unsure + 1 ))
   fi
 done
-if (( \${#paths[@]} == 0 )); then echo "0 0 0 $#"; exit 0; fi
+if (( \${#paths[@]} == 0 )); then echo "0 0 0 $# $unsure 0"; exit 0; fi
 # A relative path gets ./ in front, so find never reads a name like -delete as an action.
 for i in "\${!paths[@]}"; do case "\${paths[$i]}" in /*) ;; *) paths[$i]="./\${paths[$i]}";; esac; done
-files=$(find "\${paths[@]}" \\( -type f -o -type l \\) 2>/dev/null | wc -l | tr -d ' ')
-kb=$(du -skc "\${paths[@]}" 2>/dev/null | tail -n1 | cut -f1)
-echo "$files $(( \${kb:-0} * 1024 )) \${#paths[@]} $#"
+bad=0
+files=$(find "\${paths[@]}" \\( -type f -o -type l \\) 2>/dev/null | wc -l | tr -d ' ') || bad=1
+kb=$(du -skc "\${paths[@]}" 2>/dev/null | tail -n1 | cut -f1) || bad=1
+echo "$files $(( \${kb:-0} * 1024 )) \${#paths[@]} $# $unsure $bad"
 find "\${paths[@]}" \\( -type f -o -type l \\) 2>/dev/null | head -n ${LIST_MAX}
+exit 0
 `;
+
+/** The report for a count that met an error: what was found is the least, not the whole, and a size would mislead. */
+function partialReport(risk, files, lines, paths) {
+  return {
+    summary: `${risk.label} (could not measure all of it)`,
+    lines,
+    more: Math.max(0, files - lines.length),
+    note: files > 0
+      ? `Paths: ${paths.join(" ")}. Some folders could not be read, so this would delete at least ${files} ${files === 1 ? "file" : "files"}, maybe more.`
+      : `Paths: ${paths.join(" ")}. Some folders could not be read, so I can't tell how many files this would delete.`,
+  };
+}
 
 async function measureRm($, risk, cwd) {
   if (risk.targets.length === 0) {
@@ -1280,7 +1542,7 @@ async function measureRm($, risk, cwd) {
       ? { summary: `${risk.label} on what an earlier command lists`, lines: [], note: "The paths come from an earlier command, so I can't list them." }
       : { summary: "rm with no paths", lines: [], note: "No paths to expand." };
   }
-  if (risk.targets.some(isNetworkPath)) {
+  if (risk.targets.some(untouchable)) {
     return networkReport(risk, risk.targets);
   }
   if (risk.targets.some((t) => /\$|`|[{}]/.test(t))) {
@@ -1288,37 +1550,45 @@ async function measureRm($, risk, cwd) {
   }
   const run = await runBash($, RM_SCRIPT, risk.targets, { cwd, timeoutMs: 15000 });
   const [head, ...rest] = run.stdout.split("\n").map((l) => l.replace(/\r$/, "")).filter((l) => l !== "");
-  // The first line is "files bytes found targets"; anything else is a measuring that failed.
-  if (!/^\d+ \d+ \d+ \d+$/.test(head ?? "")) {
+  // The first line is "files bytes found targets unsure bad"; anything else is a measuring that failed.
+  if (!/^\d+ \d+ \d+ \d+ \d+ \d+$/.test(head ?? "")) {
     return { summary: `${risk.label} (could not measure it)`, lines: [], note: `The measuring gave no result I can read${run.stderr.trim() === "" ? "" : `: ${run.stderr.trim().slice(0, 200)}`}.` };
   }
-  const [files, bytes, found, seen] = head.split(" ").map(Number);
+  const [files, bytes, found, seen, unsure, bad] = head.split(" ").map(Number);
+  const lines = rest.map((l) => l.replace(/^\.\//, ""));
   if (!found) {
-    // Only a clean run (exit code 0) that saw every target and found none says there is nothing; canPass decides what that allows.
-    return { summary: `delete nothing: no file matches ${risk.targets.join(" ")}`, lines: [], note: "The paths don't exist, so rm has nothing to remove.", nothing: run.exitCode === 0 && seen === risk.targets.length };
+    // Only a clean run (exit code 0) that saw every target, could look at every place a target would
+    // be, and found none says there is nothing; canPass and honest decide what that allows and shows.
+    return { summary: `delete nothing: no file matches ${risk.targets.join(" ")}`, lines: [], note: "The paths don't exist, so rm has nothing to remove.", empty: true, nothing: run.exitCode === 0 && seen === risk.targets.length && unsure === 0 && bad === 0 };
+  }
+  if (bad || unsure || run.exitCode !== 0) {
+    return partialReport(risk, files, lines, risk.targets);
   }
   if (!files) {
     return { summary: `delete ${found} ${found === 1 ? "path" : "paths"} with no files in ${found === 1 ? "it" : "them"}`, lines: [], note: `Paths: ${risk.targets.join(" ")}` };
   }
   return {
     summary: `delete ${files} ${files === 1 ? "file" : "files"} (about ${size(bytes)})`,
-    lines: rest.map((l) => l.replace(/^\.\//, "")),
+    lines,
     more: Math.max(0, files - rest.length),
     note: `Paths: ${risk.targets.join(" ")}`,
   };
 }
 
 // Counts the files below the given paths without following junctions or symbolic links.
-// Output: "files bytes found links", then up to LIST_MAX percent-encoded file paths.
+// Output: "files bytes found links bad seen unsure", then up to LIST_MAX percent-encoded file paths.
+// `bad` counts errors other than "path not found" and folders below a target that can't be listed;
+// `unsure` counts targets not found whose nearest existing folder above can't be listed either.
 const PS_RM_SCRIPT = [
   "$ErrorActionPreference='SilentlyContinue'",
   "$in=([Console]::In.ReadToEnd()|ConvertFrom-Json).t",
   "if($null -eq $in){'no input'; exit 3}",
-  "$n=0;$bytes=0;$found=0;$links=0;$bad=0;$seen=0",
+  "$n=0;$bytes=0;$found=0;$links=0;$bad=0;$seen=0;$unsure=0",
   "$list=New-Object Collections.ArrayList;$stack=New-Object Collections.Stack",
-  "foreach($t in @($in)){ if($null -ne $t.p){$seen++}; $e=$null; if($t.lit){$r=@(Get-Item -LiteralPath $t.p -Force -ErrorVariable e)}else{$r=@(Get-Item -Path $t.p -Force -ErrorVariable e)}; foreach($x in @($e)){ if($x.FullyQualifiedErrorId -notlike 'PathNotFound*'){$bad++} }; foreach($i in $r){ $found++; if($i -is [IO.DirectoryInfo]){ if($i.Attributes -band 1024){$links++}else{$stack.Push($i)} }else{ $n++; $bytes+=$i.Length; if($list.Count -lt " + LIST_MAX + "){[void]$list.Add($i.FullName)} } } }",
-  "while($stack.Count -gt 0){ $d=$stack.Pop(); try{ foreach($c in $d.EnumerateFileSystemInfos()){ if($c -is [IO.DirectoryInfo]){ if($c.Attributes -band 1024){$links++}else{$stack.Push($c)} }else{ $n++; $bytes+=$c.Length; if($list.Count -lt " + LIST_MAX + "){[void]$list.Add($c.FullName)} } } }catch{} }",
-  "'{0} {1} {2} {3} {4} {5}' -f $n,$bytes,$found,$links,$bad,$seen",
+  "function Test-Gone($p){ $q=$p; while($true){ $q=Split-Path -Path $q -Parent; if([string]::IsNullOrEmpty($q)){$q='.'}; if(Test-Path -LiteralPath $q){ $d=Get-Item -LiteralPath $q -Force; if($d -isnot [IO.DirectoryInfo]){return $true}; try{ [void]$d.EnumerateFileSystemInfos().GetEnumerator().MoveNext(); return $true }catch{ return $false } }; if($q -eq '.'){return $false} } }",
+  "foreach($t in @($in)){ if($null -ne $t.p){$seen++}; $e=$null; if($t.lit){$r=@(Get-Item -LiteralPath $t.p -Force -ErrorVariable e)}else{$r=@(Get-Item -Path $t.p -Force -ErrorVariable e)}; foreach($x in @($e)){ if($x.FullyQualifiedErrorId -notlike 'PathNotFound*'){$bad++}elseif(-not (Test-Gone $t.p)){$unsure++} }; foreach($i in $r){ $found++; if($i -is [IO.DirectoryInfo]){ if($i.Attributes -band 1024){$links++}else{$stack.Push($i)} }else{ $n++; $bytes+=$i.Length; if($list.Count -lt " + LIST_MAX + "){[void]$list.Add($i.FullName)} } } }",
+  "while($stack.Count -gt 0){ $d=$stack.Pop(); try{ foreach($c in $d.EnumerateFileSystemInfos()){ if($c -is [IO.DirectoryInfo]){ if($c.Attributes -band 1024){$links++}else{$stack.Push($c)} }else{ $n++; $bytes+=$c.Length; if($list.Count -lt " + LIST_MAX + "){[void]$list.Add($c.FullName)} } } }catch{$bad++} }",
+  "'{0} {1} {2} {3} {4} {5} {6}' -f $n,$bytes,$found,$links,$bad,$seen,$unsure",
   "foreach($p in $list){[Uri]::EscapeDataString($p)}",
   "exit 0",
 ].join("; ");
@@ -1332,7 +1602,7 @@ async function measureRmPs($, risk, cwd) {
     // No path is named on the line, so there is nothing to look at. A pipeline may still hand it paths; they are not known here.
     return { summary: `${risk.label} with no path named`, lines: [], note: "No path is named on the command line, so I can't list what it removes (it may take its paths from an earlier command in a pipeline)." };
   }
-  if (paths.some(isNetworkPath)) {
+  if (paths.some(untouchable)) {
     return networkReport(risk, paths);
   }
   if (risk.targets.some((t) => t.dyn)) {
@@ -1340,14 +1610,19 @@ async function measureRmPs($, risk, cwd) {
   }
   const run = await runPowerShell($, PS_RM_SCRIPT, { t: risk.targets.map(({ p, lit }) => ({ p, lit })) }, { cwd, timeoutMs: 25000 });
   const [head, ...rest] = run.stdout.split("\n").map((l) => l.trim()).filter((l) => l !== "");
-  // The first line is "files bytes found links bad seen"; anything else is a measuring that failed.
-  if (!/^\d+ \d+ \d+ \d+ \d+ \d+$/.test(head ?? "")) {
+  // The first line is "files bytes found links bad seen unsure"; anything else is a measuring that failed.
+  if (!/^\d+ \d+ \d+ \d+ \d+ \d+ \d+$/.test(head ?? "")) {
     return { summary: `${risk.label} (could not measure it)`, lines: [], note: `The measuring gave no result I can read${run.stderr.trim() === "" ? "" : `: ${run.stderr.trim().slice(0, 200)}`}.` };
   }
-  const [files, bytes, found, links, bad, seen] = head.split(" ").map(Number);
+  const [files, bytes, found, links, bad, seen, unsure] = head.split(" ").map(Number);
   const base = cwd.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   const lines = rest.map((l) => {
-    const full = decodeURIComponent(l).replace(/\\/g, "/");
+    let full;
+    try {
+      full = decodeURIComponent(l).replace(/\\/g, "/");
+    } catch {
+      full = l; // not percent-encoded as expected: shown as it came
+    }
     return full.toLowerCase().startsWith(`${base}/`) ? full.slice(base.length + 1) : full;
   });
   const extra = [
@@ -1355,8 +1630,13 @@ async function measureRmPs($, risk, cwd) {
     links ? `${links} junction or symbolic link folder${links === 1 ? "" : "s"} not followed.` : "",
   ].filter((s) => s !== "").join(" ");
   if (!found) {
-    // Only a clean run that saw every target and met no error other than "path not found" (a drive it cannot look at, no access) says there is nothing.
-    return { summary: `delete nothing: no file matches ${paths.join(" ")}`, lines: [], note: "The paths don't exist, so there is nothing to remove.", nothing: run.exitCode === 0 && bad === 0 && seen === paths.length };
+    // Only a clean run that saw every target, met no error other than "path not found" (a drive it
+    // cannot look at, no access) and could look at every place a target would be says there is nothing.
+    return { summary: `delete nothing: no file matches ${paths.join(" ")}`, lines: [], note: "The paths don't exist, so there is nothing to remove.", empty: true, nothing: run.exitCode === 0 && bad === 0 && unsure === 0 && seen === paths.length };
+  }
+  if (bad || unsure || run.exitCode !== 0) {
+    const report = partialReport(risk, files, lines, paths);
+    return { ...report, note: `${report.note} ${extra}`.trim() };
   }
   if (!files) {
     return { summary: `delete ${found} ${found === 1 ? "path" : "paths"} with no files in ${found === 1 ? "it" : "them"}`, lines: [], note: `Paths: ${paths.join(" ")}. ${extra}`.trim() };
@@ -1370,6 +1650,10 @@ async function measureRmPs($, risk, cwd) {
 }
 
 async function measureGit($, risk, cwd) {
+  if (risk.scope === "unknown") {
+    // Nothing is run: a list from the wrong repository or work tree would mislead.
+    return { summary: `${risk.label} (scope unknown)`, lines: [], note: "The command uses options Holdpane does not follow (a forced checkout or switch, another source, --git-dir, --work-tree, -c, GIT_DIR and the like), so I can't tell which changes or commits it would throw away." };
+  }
   if (risk.kind === "git-push-force") {
     return await measurePush($, risk, cwd);
   }
@@ -1406,6 +1690,7 @@ async function measureGit($, risk, cwd) {
     }
     const gone = run.stdout.split("\n").filter((l) => l.startsWith("Would remove ")).map((l) => l.slice(13).trim());
     return {
+      empty: gone.length === 0,
       summary: gone.length === 0 ? "remove nothing: no untracked files match" : `remove ${gone.length} untracked ${gone.length === 1 ? "path" : "paths"}`,
       lines: gone.slice(0, LIST_MAX),
       more: Math.max(0, gone.length - LIST_MAX),
@@ -1420,11 +1705,13 @@ async function measureGit($, risk, cwd) {
   // reset --hard drops staged and unstaged changes; checkout -- . drops unstaged ones.
   const lost = risk.kind === "git-reset" ? rows : rows.filter((l) => l[1] !== " ");
   const stat = await $.process.run([...GIT, "diff", "--no-ext-diff", "--no-textconv", "--shortstat", risk.kind === "git-reset" ? "HEAD" : "--"], { cwd, timeoutMs: 15000 });
+  const shortstat = stat.exitCode === 0 ? stat.stdout.trim() : "";
   return {
+    empty: lost.length === 0,
     summary: lost.length === 0 ? "discard nothing: no uncommitted changes" : `discard uncommitted changes in ${lost.length} ${lost.length === 1 ? "file" : "files"}`,
     lines: lost.slice(0, LIST_MAX).map((l) => `${l.slice(0, 2)} ${l.slice(3)}`),
     more: Math.max(0, lost.length - LIST_MAX),
-    note: stat.stdout.trim() !== "" ? `${stat.stdout.trim()}. Uncommitted changes can't be recovered.` : "From git status --porcelain.",
+    note: shortstat !== "" ? `${shortstat}. Uncommitted changes can't be recovered.` : "From git status --porcelain.",
   };
 }
 
@@ -1438,15 +1725,14 @@ async function measurePush($, risk, cwd) {
   if (source.startsWith("-") || branch.startsWith("-") || remote.startsWith("-")) {
     return { summary: "force-push", lines: [], note: "The branch names start with a dash, so I can't tell which commits the push would drop." };
   }
-  if (!branch) {
+  if (!branch || branch === "HEAD") {
+    // No refspec, or `git push origin HEAD`: the current branch is pushed to its namesake.
     const head = await $.process.run([...GIT, "rev-parse", "--abbrev-ref", "HEAD"], { cwd, timeoutMs: 10000 });
-    branch = head.stdout.trim();
+    branch = head.exitCode === 0 ? head.stdout.trim() : "";
     source = "HEAD";
-  } else if (branch === "HEAD") {
-    // `git push origin HEAD` pushes the current branch to its namesake.
-    const head = await $.process.run([...GIT, "rev-parse", "--abbrev-ref", "HEAD"], { cwd, timeoutMs: 10000 });
-    branch = head.stdout.trim();
-    source = "HEAD";
+    if (branch === "" || branch === "HEAD") {
+      return { summary: "force-push (could not measure it)", lines: [], note: "I can't tell which branch this pushes (no current branch, or git failed), so I can't tell which commits it would drop." };
+    }
   }
   source = source || "HEAD";
   const ref = `${remote}/${branch}`;
@@ -1455,8 +1741,12 @@ async function measurePush($, risk, cwd) {
     return { summary: `force-push to ${ref}`, lines: [], note: `No local copy of ${ref}, so I can't tell which commits the push would drop. Run git fetch first.` };
   }
   const log = await $.process.run([...GIT, "log", "--oneline", "--no-decorate", "--end-of-options", `${source}..${ref}`], { cwd, timeoutMs: 15000 });
+  if (log.exitCode !== 0) {
+    return { summary: `force-push to ${ref} (could not measure it)`, lines: [], note: `git log failed, so I can't tell which commits on ${ref} the push would drop.${log.stderr.trim() === "" ? "" : ` ${log.stderr.trim().slice(0, 200)}`}` };
+  }
   const dropped = log.stdout.split("\n").map((l) => l.replace(/\r$/, "")).filter((l) => l !== "");
   return {
+    empty: dropped.length === 0,
     summary: dropped.length === 0 ? `force-push to ${ref}: drops no commits` : `force-push to ${ref}: drops ${dropped.length} ${dropped.length === 1 ? "commit" : "commits"}`,
     lines: dropped.slice(0, LIST_MAX),
     more: Math.max(0, dropped.length - LIST_MAX),
@@ -1498,14 +1788,19 @@ function size(bytes) {
 
 // ---- Drawing --------------------------------------------------------------
 
-function paneRows(report) {
-  return Math.min(24, 10 + report.lines.length + (report.more ? 1 : 0));
+// The pane shows at most this much of the command, wrapped, and says how much it cut.
+const PANE_COMMAND_CHARS = 400;
+
+function paneRows(report, command) {
+  const commandRows = Math.min(4, Math.floor(Math.min(visible(command).length, PANE_COMMAND_CHARS) / 100));
+  return Math.min(24, 10 + commandRows + report.lines.length + (report.more ? 1 : 0));
 }
 
 function draw(t, state) {
   const { Box, Text, Button } = t;
   const { report } = state;
-  const list = report.lines.map((line, i) => Text({ key: `l${i}`, children: `  ${line}`, wrap: "truncate-end" }));
+  // Everything from the command or the measuring is drawn with its hidden characters written out.
+  const list = report.lines.map((line, i) => Text({ key: `l${i}`, children: `  ${shown(line, 300)}`, wrap: "truncate-end" }));
   if (report.more) {
     list.push(Text({ key: "more", dimColor: true, children: `  + ${report.more} more` }));
   }
@@ -1521,11 +1816,11 @@ function draw(t, state) {
     borderColor: "yellow",
     paddingX: 1,
     children: [
-      Box({ key: "title", marginBottom: 1, children: Text({ bold: true, color: "yellow", children: `⚠  Holdpane · ${state.risk.label}` }) }),
-      Text({ key: "cmd", children: [Text({ dimColor: true, children: "Command  " }), Text({ bold: true, children: state.command })], wrap: "truncate-end" }),
-      Text({ key: "sum", children: [Text({ dimColor: true, children: "Would    " }), Text({ color: "red", bold: true, children: report.summary })] }),
+      Box({ key: "title", marginBottom: 1, children: Text({ bold: true, color: "yellow", children: `⚠  Holdpane · ${shown(state.risk.label, 120)}` }) }),
+      Text({ key: "cmd", children: [Text({ dimColor: true, children: "Command  " }), Text({ bold: true, children: shown(state.command, PANE_COMMAND_CHARS) })], wrap: "wrap" }),
+      Text({ key: "sum", children: [Text({ dimColor: true, children: "Would    " }), Text({ color: "red", bold: true, children: shown(report.summary, 300) })] }),
       Box({ key: "list", flexDirection: "column", marginTop: 1, children: list }),
-      report.note ? Text({ key: "note", dimColor: true, italic: true, children: report.note, wrap: "wrap" }) : null,
+      report.note ? Text({ key: "note", dimColor: true, italic: true, children: shown(report.note, 600), wrap: "wrap" }) : null,
       Box({
         key: "buttons",
         marginTop: 1,
