@@ -754,8 +754,6 @@ function stripRedirects(segment) {
 
 // ---- What counts as risky -------------------------------------------------
 
-// sudo options that take a value, so the value isn't read as the command.
-const SUDO_VALUE_OPTIONS = new Set(["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"]);
 // Commands that only read, so a bare word "migrate" in them isn't a migration.
 const READ_ONLY = new Set(["ls", "cat", "echo", "printf", "grep", "rg", "find", "less", "head", "tail", "cd", "git", "get-content", "select-string", "write-host", "write-output", "get-childitem", "gci", "dir"]);
 
@@ -852,13 +850,15 @@ function scanSegments(segments, shell, startDir, collect = null) {
   const scopes = []; // dir to restore when a ( subshell ) closes
   const pushed = []; // pushd stack, for popd
   let first = null;
+  let gitEnv = false; // a GIT_* variable was set by an earlier segment
   for (const raw of segments) {
     const opens = (raw.match(/^\s*\(+/)?.[0].trim().length) ?? 0;
     const closes = countTail(stripRedirects(raw), ")");
     for (let k = 0; k < opens; k += 1) {
       scopes.push(dir);
     }
-    const risk = shell === "ps" ? classifyPsSegment(raw, dir, pushed) : classifySegment(raw, dir, pushed);
+    const risk = shell === "ps" ? classifyPsSegment(raw, dir, pushed, gitEnv) : classifySegment(raw, dir, pushed, gitEnv);
+    gitEnv = gitEnv || risk?.gitEnv === true;
     if (risk !== null && risk.cd === undefined) {
       if (collect === null) {
         return risk;
@@ -875,8 +875,126 @@ function scanSegments(segments, shell, startDir, collect = null) {
   return first;
 }
 
-// Words that can come before the real command without changing what it does.
-const PREFIXES = new Set(["command", "exec", "env", "nohup", "time", "then", "do", "else", "!"]);
+// Programs and words that run the command after them (`sudo -u root rm -rf x`). For each: the
+// short options that take a value (`short`, also written together as `-uroot`), the short options
+// that take none (`flags`), the same for long options (`long`, `longFlags`; any unambiguous start
+// counts), the option whose value is a folder the command runs in (`chdir`), the option whose value
+// is itself a command line (`split`, env -S), and how many plain words follow the options before
+// the command (`positional`: the duration of timeout). null: a shell keyword, no options.
+const WRAPPERS = new Map([
+  ["sudo", { short: "ugCDhprtTU", flags: "AbEeHiKklnPSsVv", long: ["user", "group", "close-from", "chdir", "host", "prompt", "role", "type", "command-timeout", "other-user"], longFlags: ["askpass", "background", "preserve-env", "edit", "set-home", "login", "remove-timestamp", "reset-timestamp", "list", "non-interactive", "preserve-groups", "stdin", "shell", "validate", "version", "help", "bell"], chdir: ["D", "chdir"] }],
+  ["doas", { short: "uC", flags: "nsL" }],
+  ["env", { short: "uCS", flags: "i0v", long: ["unset", "chdir", "split-string"], longFlags: ["ignore-environment", "null", "debug", "block-signal", "default-signal", "ignore-signal", "list-signal-handling"], chdir: ["C", "chdir"], split: ["S", "split-string"] }],
+  ["time", { short: "fo", flags: "pavq", long: ["format", "output"], longFlags: ["portability", "append", "verbose", "quiet"] }],
+  ["nice", { short: "n", long: ["adjustment"], numeric: true }],
+  ["timeout", { short: "sk", flags: "v", long: ["signal", "kill-after"], longFlags: ["preserve-status", "foreground", "verbose"], positional: 1 }],
+  ["stdbuf", { short: "ioe", long: ["input", "output", "error"] }],
+  ["ionice", { short: "cnpPu", flags: "t", long: ["class", "classdata", "pid", "pgid", "uid"], longFlags: ["ignore"] }],
+  ["nohup", {}],
+  ["command", { flags: "pvV" }],
+  ["exec", { short: "a", flags: "cl" }],
+  ["then", null],
+  ["do", null],
+  ["else", null],
+  ["!", null],
+]);
+// Command names that make a line risky when an option Holdpane does not know hides where the command starts.
+const RISKY_NAMES = new Set(["rm", "git", "xargs", "bash", "sh", "zsh", "dash", "powershell", "pwsh", "cmd"]);
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/**
+ * Takes the wrappers and VAR=value words off the front of `words` (changed in place), with their
+ * options and the values of those options. Returns { gitEnv, doubt, chdir }: whether a GIT_* variable
+ * is set for the command, whether an option was not known (its value may then be taken for the
+ * command), and the folders the command is moved to (`env -C dir`, `sudo -D dir`).
+ */
+function skipWrappers(words) {
+  let gitEnv = false;
+  let doubt = false;
+  const chdir = [];
+  for (let guard = 0; guard < 100 && words.length > 0; guard += 1) {
+    if (ASSIGNMENT.test(words[0])) {
+      gitEnv = gitEnv || /^GIT_/i.test(words[0]);
+      words.shift(); // VAR=value
+      continue;
+    }
+    const name = words[0].replace(/^\\/, "").replace(/^.*[\\/]/, "");
+    if (!WRAPPERS.has(name)) {
+      break;
+    }
+    const w = WRAPPERS.get(name);
+    words.shift();
+    if (w === null) {
+      continue;
+    }
+    let split = null; // env -S: its value is the command line
+    while (split === null && words.length > 0 && words[0].startsWith("-")) {
+      const option = words.shift();
+      if (option === "--") {
+        break;
+      }
+      if (option === "-") {
+        continue; // env -: an empty environment
+      }
+      const take = (rest) => (rest !== "" ? rest : (words.shift() ?? ""));
+      if (option.startsWith("--")) {
+        const eq = option.indexOf("=");
+        const long = option.slice(2, eq < 0 ? undefined : eq);
+        const valued = (w.long ?? []).filter((o) => o.startsWith(long));
+        const plain = (w.longFlags ?? []).filter((o) => o.startsWith(long));
+        if (valued.length === 0 && plain.length === 0) {
+          doubt = true;
+          continue;
+        }
+        if (valued.length > 0 && plain.length > 0) {
+          doubt = true; // ambiguous: whether the next word is its value is not known
+          continue;
+        }
+        if (valued.length > 0) {
+          const value = eq < 0 ? (words.shift() ?? "") : option.slice(eq + 1);
+          doubt = doubt || /['"]/.test(value); // a quote inside a word: the words may be cut wrongly
+          if (w.chdir !== undefined && valued.length === 1 && valued[0] === w.chdir[1]) {
+            chdir.push(value);
+          } else if (w.split !== undefined && valued.length === 1 && valued[0] === w.split[1]) {
+            split = value;
+          }
+        }
+        continue;
+      }
+      if (w.numeric === true && /^-\d+$/.test(option)) {
+        continue; // nice -5
+      }
+      for (let j = 1; j < option.length; j += 1) {
+        const c = option[j];
+        if ((w.short ?? "").includes(c)) {
+          const value = take(option.slice(j + 1));
+          doubt = doubt || /['"]/.test(value); // a quote inside a word: the words may be cut wrongly
+          if (w.chdir !== undefined && c === w.chdir[0]) {
+            chdir.push(value);
+          } else if (w.split !== undefined && c === w.split[0]) {
+            split = value;
+          }
+          break;
+        }
+        if (!(w.flags ?? "").includes(c)) {
+          doubt = true; // an option that is not known, maybe with a value
+          break;
+        }
+      }
+    }
+    if (split !== null) {
+      words.unshift(...tokenize(split.replace(/['"]/g, ""))); // the shell has removed the quotes of the value
+      continue;
+    }
+    for (let k = 0; k < (w.positional ?? 0) && words.length > 0; k += 1) {
+      words.shift(); // timeout's duration
+    }
+  }
+  if (words.length > 0 && (ASSIGNMENT.test(words[0]) || WRAPPERS.has(words[0].replace(/^.*[\\/]/, "")))) {
+    doubt = true; // more wrappers than the guard reads: where the command starts is not sure
+  }
+  return { gitEnv, doubt, chdir };
+}
 
 // The long options of GNU rm that neither recurse nor force. rm takes any unambiguous start of a
 // long option (`--rec`, `--forc`), so a start is read as every option it could be the start of.
@@ -1015,54 +1133,47 @@ function classifyPowerShellCall(args, dir) {
   return null;
 }
 
-/** One segment: a risk, { cd } for a folder change, or null. */
-function classifySegment(segment, dir, pushed) {
+/**
+ * One segment: a risk, { cd } for a folder change, or null. `gitEnv`: a GIT_* variable was set
+ * earlier on the line. A segment that sets one returns { cd, gitEnv: true }.
+ */
+function classifySegment(segment, dir, pushed, gitEnvBefore = false) {
   // Redirects at the end go first, so `(cd sub && rm -rf out) > log 2>&1` leaves `rm -rf out`.
   // A closing } is only dropped when the segment opened a { group: in `rm -rf {a,b}` it is part of a path.
   const trimmed = stripRedirects(segment.trim());
   const inner = cutTail(trimmed.replace(/^[({]+\s*/, ""), ")");
   const words = tokenize(trimmed.startsWith("{") ? cutTail(inner, "}") : inner);
-  let gitEnv = false; // GIT_DIR=..., GIT_WORK_TREE=... in front move what git acts on
-  while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
-    gitEnv = gitEnv || /^GIT_/i.test(words[0]);
-    words.shift(); // leading VAR=value
+  const wrapped = skipWrappers(words);
+  // GIT_DIR=..., GIT_WORK_TREE=... in front, or set earlier on the line, move what git acts on.
+  const gitEnv = gitEnvBefore || wrapped.gitEnv;
+  // env -C dir and sudo -D dir run the command in another folder.
+  const runDir = wrapped.chdir.reduce((d, c) => joinDir(d, c), dir);
+  if (words.length === 0) {
+    return wrapped.gitEnv ? { cd: dir, gitEnv: true } : null; // GIT_DIR=x on its own
   }
-  if (words[0] === "sudo") {
-    words.shift();
-    while (words.length > 0 && words[0].startsWith("-")) {
-      const option = words.shift();
-      if (SUDO_VALUE_OPTIONS.has(option)) {
-        words.shift();
-      }
+  if (["export", "declare", "typeset", "local", "readonly"].includes(words[0]) && words.slice(1).some((w) => /^GIT_[A-Za-z0-9_]*=/i.test(w))) {
+    return { cd: dir, gitEnv: true }; // export GIT_DIR=x
+  }
+  const risk = classifyWords(words, runDir, pushed, gitEnv);
+  if (risk !== null || !wrapped.doubt) {
+    return risk;
+  }
+  // An option Holdpane does not know may have taken the next word as its value, so where the command
+  // starts is not sure. A risky command name further on is read from there, or held unread.
+  for (let i = 1; i < words.length; i += 1) {
+    const name = words[i].replace(/^\\/, "").replace(/^.*[\\/]/, "").replace(/\.exe$/i, "").toLowerCase();
+    if (RISKY_NAMES.has(name)) {
+      const later = classifyWords(words.slice(i), runDir, [...pushed], gitEnv);
+      return later !== null && later.cd === undefined
+        ? later
+        : opaque("bash", `${name} after an option Holdpane does not know`, "An option in front of the command is not one Holdpane knows, so it can't tell where the command starts and what it does.", runDir);
     }
   }
-  let prefixed = false;
-  while (words.length > 0 && (PREFIXES.has(words[0]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]))) {
-    gitEnv = gitEnv || /^GIT_/i.test(words[0]);
-    words.shift();
-    prefixed = true;
-  }
-  while (prefixed && words.length > 0 && words[0].startsWith("-")) {
-    words.shift(); // env -i, time -p
-  }
-  if (words[0] === "timeout") {
-    words.shift();
-    while (words.length > 0 && words[0].startsWith("-")) {
-      const option = words.shift();
-      if (option === "-s" || option === "-k" || option === "--signal" || option === "--kill-after") {
-        words.shift();
-      }
-    }
-    words.shift(); // the duration
-  }
-  if (words[0] === "nice") {
-    words.shift();
-    if (words[0] === "-n") {
-      words.splice(0, 2);
-    } else if (/^-\d+$/.test(words[0] ?? "")) {
-      words.shift();
-    }
-  }
+  return classifyMigration("", words.slice(1), words.join(" "), runDir, "bash");
+}
+
+/** The command words of a segment, once the wrappers in front are gone: a risk, { cd }, or null. */
+function classifyWords(words, dir, pushed, gitEnv) {
   const [first, ...args] = words;
   if (first === undefined) {
     return null;
@@ -1222,8 +1333,20 @@ function psValueParts(value) {
   return psTokenize(value)[0]?.parts ?? [];
 }
 
-/** One PowerShell segment: a risk, { cd } for a folder change, or null. */
-function classifyPsSegment(segment, dir, pushed) {
+// Setting a GIT_* environment variable in PowerShell: $env:GIT_DIR = ..., Set-Item env:GIT_DIR,
+// [Environment]::SetEnvironmentVariable('GIT_DIR', ...).
+const PS_GIT_ENV = /(?:\benv:|SetEnvironmentVariable\s*\(\s*['"])GIT_/i;
+
+/** One PowerShell segment: a risk, { cd } for a folder change, or null. `gitEnv` as in classifySegment. */
+function classifyPsSegment(segment, dir, pushed, gitEnv = false) {
+  const risk = classifyPsCommand(segment, dir, pushed, gitEnv);
+  if (risk === null && PS_GIT_ENV.test(segment)) {
+    return { cd: dir, gitEnv: true };
+  }
+  return risk;
+}
+
+function classifyPsCommand(segment, dir, pushed, gitEnv) {
   const text = stripRedirects(segment.trim())
     .replace(/^(?:\[[\w.,[\]\s]+\]\s*)?\$[\w:.]+(?:\[[^\]]*\])?\s*[+\-*/%]?=\s*/, "") // $out = cmd, [string]$o = cmd, $x[0] = cmd
     .replace(/^\$[\w:.]+\s*=\s*/, "") // $a = $b = cmd
@@ -1322,7 +1445,7 @@ function classifyPsSegment(segment, dir, pushed) {
   }
 
   if (cmd === "git") {
-    const risk = classifyGit(args.map((w) => w.parts.join(",")), dir);
+    const risk = classifyGit(args.map((w) => w.parts.join(",")), dir, gitEnv);
     if (risk !== null) {
       return { ...risk, shell: "ps" };
     }

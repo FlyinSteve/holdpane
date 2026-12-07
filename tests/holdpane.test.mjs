@@ -880,3 +880,99 @@ test("R8: a toast that fails after Proceed does not undo the Proceed", async () 
     assert.equal(r.ran, true);
   }
 });
+
+test("wrappers: a command after env, time, nice, timeout, sudo and the like is read with their options and values", async () => {
+  const held = [
+    "env -u NAME rm -rf src",
+    "env -uNAME rm -rf src",
+    "env -iu NAME rm -rf src",
+    "env -C /tmp rm -rf src",
+    "env --unset=NAME rm -rf src",
+    "env --unset NAME rm -rf src",
+    "env --chdir=/tmp rm -rf src",
+    "env - rm -rf src",
+    "env -S 'rm -rf src'",
+    "env --split-string='rm -rf src'",
+    "env -i X=1 GIT=2 rm -rf src",
+    "time -f fmt rm -rf src",
+    "time -o out.txt -a rm -rf src",
+    "time --format=%e rm -rf src",
+    "nice -n 5 rm -rf src",
+    "nice -n5 rm -rf src",
+    "nice -5 rm -rf src",
+    "nice --adjustment=5 rm -rf src",
+    "timeout -s KILL 5 rm -rf src",
+    "timeout --signal=KILL -k 2 5 rm -rf src",
+    "timeout --preserve-status 5 rm -rf src",
+    "stdbuf -o L rm -rf src",
+    "stdbuf -oL -eL rm -rf src",
+    "ionice -c 3 rm -rf src",
+    "ionice -c3 -n7 rm -rf src",
+    "nohup rm -rf src",
+    "sudo -u root rm -rf src",
+    "sudo -uroot rm -rf src",
+    "sudo --user=root rm -rf src",
+    "sudo -g wheel -E rm -rf src",
+    "sudo -D /tmp rm -rf src",
+    "doas -u root rm -rf src",
+    "exec -a name rm -rf src",
+    "command -p rm -rf src",
+    "sudo env X=1 nice -n 5 timeout 5 rm -rf src",
+    "/usr/bin/env -u NAME rm -rf src",
+    "then env -u NAME rm -rf src",
+  ];
+  for (const command of held) {
+    const r = await outcome("Bash", command, { overrides: { exists: new Set(["src"]) } });
+    assert.equal(r.how, "held", command);
+  }
+  // Harmless commands behind the same wrappers still run.
+  for (const command of ["env -u NAME ls", "time -f fmt echo hi", "nice -n 5 make", "timeout -s KILL 5 sleep 1", "sudo -u root whoami", "env -S 'echo hi'"]) {
+    const r = await outcome("Bash", command);
+    assert.equal(r.how, "pass", command);
+  }
+});
+
+test("wrappers: an option that is not known, followed by a risky command name, is held", async () => {
+  for (const command of ["env --frobnicate x rm -rf src", "env -Z x rm -rf src", "nice --frob rm -rf src", "sudo -Q x rm -rf src", "time -Z x git reset --hard", "env --frob x git status", "timeout --frob 5 bash -c 'rm -rf src'", "env -Z x python manage.py migrate"]) {
+    const r = await outcome("Bash", command, { overrides: { exists: new Set(["src"]) } });
+    assert.equal(r.how, "held", command);
+  }
+  // More wrappers than are read in front of a risky command: held as well.
+  assert.equal((await outcome("Bash", `${"env ".repeat(150)}rm -rf src`, { overrides: { exists: new Set(["src"]) } })).how, "held");
+  // Without a risky name after it, an unknown option changes nothing.
+  assert.equal((await outcome("Bash", "env --frobnicate x ls")).how, "pass");
+});
+
+test("wrappers: env -C and sudo -D measure in the folder the command runs in", async () => {
+  for (const [command, folder] of [["env -C sub rm -rf src", "sub"], ["sudo -D sub rm -rf src", "sub"], ["env --chdir=sub rm -rf src", "sub"]]) {
+    const host = await setup(MODULE, {}, { surfaces: [] });
+    await callTool(host, "Bash", command);
+    const cd = host.commands.find((argv) => argv.includes("holdpane") && argv.includes(folder) && argv.length === 5);
+    assert.ok(cd !== undefined, `${command}: ${JSON.stringify(host.commands)}`);
+  }
+});
+
+test("git scope: GIT_DIR and the like set earlier on the line make the scope unknown, and no git runs", async () => {
+  const cases = [
+    ["PowerShell", "$env:GIT_DIR = 'other/.git'; git reset --hard"],
+    ["PowerShell", "$env:GIT_WORK_TREE='../x'; git checkout -- ."],
+    ["PowerShell", "$Env:git_index_file = 'x'; git reset --hard"],
+    ["PowerShell", "Set-Item env:GIT_DIR other; git clean -fd"],
+    ["PowerShell", "[Environment]::SetEnvironmentVariable('GIT_DIR', 'x'); git reset --hard"],
+    ["PowerShell", "$env:GIT_DIR = 'x'\ngit reset --hard"],
+    ["Bash", "export GIT_DIR=other/.git; git reset --hard"],
+    ["Bash", "GIT_WORK_TREE=../x; git reset --hard"],
+    ["Bash", "export GIT_INDEX_FILE=x && git checkout -- ."],
+  ];
+  for (const [tool, command] of cases) {
+    const r = await outcome(tool, command);
+    assert.equal(r.how, "held", command);
+    assert.match(r.host.asked[0].question, /scope unknown/, command);
+    assert.ok(!r.host.commands.some((argv) => argv[0] === "git"), `${command}: git ran`);
+  }
+  // Other variables leave the scope as it is.
+  for (const [tool, command] of [["PowerShell", "$env:FOO = 'x'; git reset --hard"], ["Bash", "export FOO=x; git reset --hard"]]) {
+    const r = await outcome(tool, command);
+    assert.doesNotMatch(r.host.asked[0].question, /scope unknown/, command);
+  }
+});
