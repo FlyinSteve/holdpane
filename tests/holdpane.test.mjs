@@ -4,6 +4,10 @@
 // print, and a test checks whether the module lets a command through (`ran`) or holds it.
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { callTool, setup } from "./host.mjs";
@@ -975,4 +979,129 @@ test("git scope: GIT_DIR and the like set earlier on the line make the scope unk
     const r = await outcome(tool, command);
     assert.doesNotMatch(r.host.asked[0].question, /scope unknown/, command);
   }
+});
+
+// ---- Second review of 0.3.5 -------------------------------------------------------------------
+
+/** A host whose PowerShell measuring runs the real program (powershell.exe on Windows, else pwsh) in `cwd`; null if there is none. */
+async function realPowerShellHost(cwd) {
+  const exe = process.platform === "win32" ? "powershell.exe" : "pwsh";
+  if (spawnSync(exe, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], { timeout: 30000 }).status !== 0) {
+    return null;
+  }
+  const host = await setup(MODULE, {}, {
+    run: async (argv, init, h, def) => {
+      if (argv[0] !== "pwsh" || init?.stdin === undefined) {
+        return def(argv, init);
+      }
+      const r = spawnSync(exe, argv.slice(1), { input: init.stdin, cwd: init.cwd, encoding: "utf8", timeout: 60000 });
+      return { exitCode: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+    },
+  });
+  host.$.session.cwd = async () => cwd;
+  return host;
+}
+
+test("long paths: a missing target whose full path has 248 characters or more is not taken as missing (real PowerShell)", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "holdpane-long-"));
+  try {
+    // The runner works: a short missing target passes.
+    const short = await realPowerShellHost(root);
+    if (short === null) {
+      t.skip("no PowerShell on this machine");
+      return;
+    }
+    assert.equal((await callTool(short, "PowerShell", "Remove-Item -Recurse -Force nothere")).ran, true, "a short missing target");
+    assert.equal(short.asked.length, 0);
+    // Full path of 250 characters (Windows PowerShell 5.1 can't see a folder from 248 on): held, could not measure.
+    const tail = 250 - root.length - 1 - 121;
+    const target = `${"p".repeat(120)}/${"q".repeat(tail)}`;
+    const long = await realPowerShellHost(root);
+    const r = await callTool(long, "PowerShell", `Remove-Item -Recurse -Force ${target}`);
+    assert.equal(r.ran, false, "a long missing target ran without a question");
+    assert.match(long.asked[0].question, /could not measure it/);
+    // A folder that exists, with a full path over 260 characters: held, whichever PowerShell measures.
+    const deep = `${"d".repeat(120)}/${"e".repeat(150)}`;
+    mkdirSync(join(root, deep), { recursive: true });
+    writeFileSync(join(root, deep, "keep.txt"), "x");
+    const there = await realPowerShellHost(root);
+    assert.equal((await callTool(there, "PowerShell", `Remove-Item -Recurse -Force ${deep}`)).ran, false, "a long existing folder ran without a question");
+  } finally {
+    rmSync(root, { recursive: true, force: true }); // the test's own throwaway folder
+  }
+});
+
+test("names: upper case and .exe in command and wrapper names, chroot, setsid, busybox and odd assignments are read", async () => {
+  const held = [
+    "RM -rf src",
+    "Rm -rf src",
+    "rM.EXE -rf src",
+    "GIT reset --hard",
+    "xargs RM -rf < list",
+    "ENV rm -rf src",
+    "env.exe rm -rf src",
+    "Sudo rm -rf src",
+    "sudo.exe rm -rf src",
+    "timeout.exe 5 rm -rf src",
+    "chroot / rm -rf src",
+    "chroot --userspec=a:b /x rm -rf src",
+    "setsid rm -rf src",
+    "setsid -f rm -rf src",
+    "busybox rm -rf src",
+    "env A-B=1 rm -rf src",
+    "env 1=2 rm -rf src",
+    "nice env A-B=1 rm -rf src",
+    "sudo A-B=1 rm -rf src",
+    "A-B=1 rm -rf src",
+    "FOO+=1 rm -rf src",
+    "cmd /c RMDIR /S /Q src",
+  ];
+  for (const command of held) {
+    const r = await outcome("Bash", command, { overrides: { exists: new Set(["src"]) } });
+    assert.equal(r.how, "held", command);
+  }
+  // GIT_DIR+=x moves git as GIT_DIR=x does.
+  const git = await outcome("Bash", "GIT_DIR+=x git reset --hard");
+  assert.match(git.host.asked[0].question, /scope unknown/);
+  // chroot runs the command in its new root.
+  const host = await setup(MODULE, {}, { surfaces: [] });
+  await callTool(host, "Bash", "chroot sub rm -rf src");
+  assert.ok(host.commands.some((argv) => argv.includes("holdpane") && argv.includes("sub") && argv.length === 5), JSON.stringify(host.commands));
+  // Harmless commands behind the same names still run.
+  for (const command of ["ENV ls", "FOO+=1 ls", "chroot / ls", "busybox ls", "setsid sleep 1", "make CFLAGS=-O2", "echo a=b rm"]) {
+    assert.equal((await outcome("Bash", command)).how, "pass", command);
+  }
+});
+
+test("git scope: Env:\\GIT_DIR (with a backslash or a slash) makes the scope unknown, and no git runs", async () => {
+  for (const command of ["Set-Item -Path Env:\\GIT_DIR -Value x; git reset --hard", "Set-Item Env:/GIT_WORK_TREE x; git reset --hard", "Set-Item Env:GIT_DIR x; git reset --hard", "${Env:\\GIT_DIR} = 'x'; git reset --hard"]) {
+    const r = await outcome("PowerShell", command);
+    assert.equal(r.how, "held", command);
+    assert.match(r.host.asked[0].question, /scope unknown/, command);
+    assert.ok(!r.host.commands.some((argv) => argv[0] === "git"), `${command}: git ran`);
+  }
+});
+
+test("hidden characters: zero-width characters, the soft hyphen and every space but the plain one are written out", async () => {
+  const hidden = [0xa0, 0x2003, 0x3000, 0x202f, 0x200b, 0x200d, 0x2060, 0xfeff, 0xad, 0x180e];
+  for (const code of hidden) {
+    const c = ch(code);
+    const written = `\\u${code.toString(16).padStart(4, "0")}`;
+    const host = await setup(MODULE, {}, { surfaces: [] });
+    const r = await callTool(host, "Bash", `rm -rf src${c}x`);
+    const { question } = host.asked[0];
+    assert.ok(!question.includes(c), `${written} is in the question`);
+    assert.ok(question.includes(written), `${written} is not written out: ${JSON.stringify(question)}`);
+    assert.ok(!r.deny.includes(c), `${written} is in the refusal`);
+  }
+  // A tag character beyond the BMP is written out whole, as \u{...}.
+  const tag = String.fromCodePoint(0xe0041);
+  const host = await setup(MODULE, {}, { surfaces: [] });
+  await callTool(host, "Bash", `rm -rf src${tag}x`);
+  assert.ok(!host.asked[0].question.includes(tag));
+  assert.ok(host.asked[0].question.includes("\\" + "u{e0041}"), host.asked[0].question);
+  // A plain space, a tab and letters beyond ASCII stay as they are.
+  const plain = await setup(MODULE, {}, { surfaces: [] });
+  await callTool(plain, "Bash", "rm -rf Größe\tsrc");
+  assert.match(plain.asked[0].question, /rm -rf Größe\tsrc/);
 });

@@ -238,13 +238,25 @@ const ASK_PROCEED = "Proceed (run it)";
 const ASK_MAX_CHARS = 1000;
 
 // Characters that would hide or rearrange text in the pane, the question or the refusal: control
-// characters (C0 and C1, tab excepted), line and paragraph separators, and the bidirectional marks,
-// embeddings, overrides and isolates. They are shown as \uXXXX (a line break as \n, \r).
-const HIDDEN_CHARS = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+// characters (Unicode class Cc, tab excepted), format characters (Cf: zero-width spaces and joiners,
+// the soft hyphen, the byte order mark, the bidirectional marks, embeddings, overrides and isolates,
+// tag characters), line and paragraph separators (Zl, Zp) and every space but the plain one (Zs:
+// no-break space, em space, ideographic space ...). They are shown as \uXXXX, beyond the BMP as
+// \u{XXXXX} (a line break as \n, \r).
+const HIDDEN_CHARS = /(?!\t)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|(?! )\p{Zs}/gu;
 
 /** `text` with every hidden character written out, so a name or a command shows what it really holds. */
 function visible(text) {
-  return String(text).replace(HIDDEN_CHARS, (c) => (c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
+  return String(text).replace(HIDDEN_CHARS, (c) => {
+    if (c === "\n") {
+      return "\\n";
+    }
+    if (c === "\r") {
+      return "\\r";
+    }
+    const code = c.codePointAt(0).toString(16);
+    return code.length > 4 ? `\\u{${code}}` : `\\u${code.padStart(4, "0")}`;
+  });
 }
 
 /** `text` cut to `max` characters, saying how many were cut. A surrogate pair is not split. */
@@ -329,7 +341,7 @@ function honest(report, text, shell, risk, parts) {
       ? "Found no file under these names, but Monitor's shell is not known here, so the names may lead elsewhere when it runs."
       : report.nothing === true
       ? "Found no file under these names, but the command is not written plainly, so the shell may read the names differently than Holdpane did."
-      : "Found no file under these names, but the measuring did not finish cleanly (a folder it could not read, for example), so it can't tell what the command would delete.";
+      : "Found no file under these names, but the measuring did not finish cleanly (a folder it could not read or a path too long to look at, for example), so it can't tell what the command would delete.";
     return { ...report, summary: `${risk.label} (could not measure it)`, lines: [], more: 0, note };
   }
   return report;
@@ -880,7 +892,9 @@ function scanSegments(segments, shell, startDir, collect = null) {
 // that take none (`flags`), the same for long options (`long`, `longFlags`; any unambiguous start
 // counts), the option whose value is a folder the command runs in (`chdir`), the option whose value
 // is itself a command line (`split`, env -S), and how many plain words follow the options before
-// the command (`positional`: the duration of timeout). null: a shell keyword, no options.
+// the command (`positional`: the duration of timeout, the new root of chroot; `positionalChdir`: that
+// word is the folder the command runs in). null: a shell keyword, no options. Names are compared
+// without folder and .exe and in lower case (Git Bash on Windows finds `ENV` and `env.exe` too).
 const WRAPPERS = new Map([
   ["sudo", { short: "ugCDhprtTU", flags: "AbEeHiKklnPSsVv", long: ["user", "group", "close-from", "chdir", "host", "prompt", "role", "type", "command-timeout", "other-user"], longFlags: ["askpass", "background", "preserve-env", "edit", "set-home", "login", "remove-timestamp", "reset-timestamp", "list", "non-interactive", "preserve-groups", "stdin", "shell", "validate", "version", "help", "bell"], chdir: ["D", "chdir"] }],
   ["doas", { short: "uC", flags: "nsL" }],
@@ -891,6 +905,9 @@ const WRAPPERS = new Map([
   ["stdbuf", { short: "ioe", long: ["input", "output", "error"] }],
   ["ionice", { short: "cnpPu", flags: "t", long: ["class", "classdata", "pid", "pgid", "uid"], longFlags: ["ignore"] }],
   ["nohup", {}],
+  ["chroot", { long: ["groups", "userspec"], longFlags: ["skip-chdir", "help", "version"], positional: 1, positionalChdir: true }],
+  ["setsid", { flags: "cfw", longFlags: ["ctty", "fork", "wait", "help", "version"] }],
+  ["busybox", { longFlags: ["list", "list-full", "install", "help"] }],
   ["command", { flags: "pvV" }],
   ["exec", { short: "a", flags: "cl" }],
   ["then", null],
@@ -900,7 +917,15 @@ const WRAPPERS = new Map([
 ]);
 // Command names that make a line risky when an option Holdpane does not know hides where the command starts.
 const RISKY_NAMES = new Set(["rm", "git", "xargs", "bash", "sh", "zsh", "dash", "powershell", "pwsh", "cmd"]);
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+// A word in front of the command that looks like NAME=value or NAME+=value. Bash takes only valid
+// names, env takes any word with `=` (`env A-B=1 rm ...`), so in doubt any such word is read as an
+// assignment and the rest of the line is checked.
+const ASSIGNMENT = /^[^-=][^=]*=/;
+
+/** A wrapper's name as Holdpane compares it: no leading backslash, no folder, no .exe, lower case. */
+function wrapperName(word) {
+  return word.replace(/^\\/, "").replace(/^.*[\\/]/, "").replace(/\.exe$/i, "").toLowerCase();
+}
 
 /**
  * Takes the wrappers and VAR=value words off the front of `words` (changed in place), with their
@@ -918,7 +943,7 @@ function skipWrappers(words) {
       words.shift(); // VAR=value
       continue;
     }
-    const name = words[0].replace(/^\\/, "").replace(/^.*[\\/]/, "");
+    const name = wrapperName(words[0]);
     if (!WRAPPERS.has(name)) {
       break;
     }
@@ -987,10 +1012,13 @@ function skipWrappers(words) {
       continue;
     }
     for (let k = 0; k < (w.positional ?? 0) && words.length > 0; k += 1) {
-      words.shift(); // timeout's duration
+      const word = words.shift(); // timeout's duration, chroot's new root
+      if (w.positionalChdir === true) {
+        chdir.push(word);
+      }
     }
   }
-  if (words.length > 0 && (ASSIGNMENT.test(words[0]) || WRAPPERS.has(words[0].replace(/^.*[\\/]/, "")))) {
+  if (words.length > 0 && (ASSIGNMENT.test(words[0]) || WRAPPERS.has(wrapperName(words[0])))) {
     doubt = true; // more wrappers than the guard reads: where the command starts is not sure
   }
   return { gitEnv, doubt, chdir };
@@ -1151,7 +1179,7 @@ function classifySegment(segment, dir, pushed, gitEnvBefore = false) {
   if (words.length === 0) {
     return wrapped.gitEnv ? { cd: dir, gitEnv: true } : null; // GIT_DIR=x on its own
   }
-  if (["export", "declare", "typeset", "local", "readonly"].includes(words[0]) && words.slice(1).some((w) => /^GIT_[A-Za-z0-9_]*=/i.test(w))) {
+  if (["export", "declare", "typeset", "local", "readonly"].includes(words[0]) && words.slice(1).some((w) => /^GIT_[A-Za-z0-9_]*\+?=/i.test(w))) {
     return { cd: dir, gitEnv: true }; // export GIT_DIR=x
   }
   const risk = classifyWords(words, runDir, pushed, gitEnv);
@@ -1189,8 +1217,9 @@ function classifyWords(words, dir, pushed, gitEnv) {
   if (cmd === "popd") {
     return { cd: pushed.length > 0 ? pushed.pop() : "-" };
   }
-  // The program's name without its folder and .exe, so /c/Program Files/Git/cmd/git.exe is git.
-  const base = cmd.replace(/^.*[\\/]/, "").replace(/\.exe$/i, "");
+  // The program's name without its folder and .exe and in lower case, so /c/Program Files/Git/cmd/git.exe
+  // is git, and so is GIT: Git Bash on Windows finds RM and Rm as rm, the file system ignores case.
+  const base = cmd.replace(/^.*[\\/]/, "").replace(/\.exe$/i, "").toLowerCase();
   if (base === "rm") {
     const flags = args.filter((a) => a.startsWith("-"));
     const { recursive, force } = rmFlags(flags);
@@ -1200,7 +1229,7 @@ function classifyWords(words, dir, pushed, gitEnv) {
     }
   }
   if (base === "xargs") {
-    const at = args.findIndex((a) => a.replace(/^.*[\\/]/, "") === "rm");
+    const at = args.findIndex((a) => wrapperName(a) === "rm");
     if (at >= 0) {
       const flags = args.slice(at + 1).filter((a) => a.startsWith("-"));
       const { recursive, force } = rmFlags(flags);
@@ -1333,9 +1362,9 @@ function psValueParts(value) {
   return psTokenize(value)[0]?.parts ?? [];
 }
 
-// Setting a GIT_* environment variable in PowerShell: $env:GIT_DIR = ..., Set-Item env:GIT_DIR,
+// Setting a GIT_* environment variable in PowerShell: $env:GIT_DIR = ..., Set-Item env:GIT_DIR (also Env:\GIT_DIR),
 // [Environment]::SetEnvironmentVariable('GIT_DIR', ...).
-const PS_GIT_ENV = /(?:\benv:|SetEnvironmentVariable\s*\(\s*['"])GIT_/i;
+const PS_GIT_ENV = /(?:\benv:[\\/]?|SetEnvironmentVariable\s*\(\s*['"])GIT_/i;
 
 /** One PowerShell segment: a risk, { cd } for a folder change, or null. `gitEnv` as in classifySegment. */
 function classifyPsSegment(segment, dir, pushed, gitEnv = false) {
@@ -1701,7 +1730,9 @@ async function measureRm($, risk, cwd) {
 // Counts the files below the given paths without following junctions or symbolic links.
 // Output: "files bytes found links bad seen unsure", then up to LIST_MAX percent-encoded file paths.
 // `bad` counts errors other than "path not found" and folders below a target that can't be listed;
-// `unsure` counts targets not found whose nearest existing folder above can't be listed either.
+// `unsure` counts targets not found whose nearest existing folder above can't be listed either, and
+// targets not found whose full path has 248 characters or more: Windows PowerShell 5.1 does not see
+// such paths, while PowerShell 7 finds them and would delete them.
 const PS_RM_SCRIPT = [
   "$ErrorActionPreference='SilentlyContinue'",
   "$in=([Console]::In.ReadToEnd()|ConvertFrom-Json).t",
@@ -1709,7 +1740,8 @@ const PS_RM_SCRIPT = [
   "$n=0;$bytes=0;$found=0;$links=0;$bad=0;$seen=0;$unsure=0",
   "$list=New-Object Collections.ArrayList;$stack=New-Object Collections.Stack",
   "function Test-Gone($p){ $q=$p; while($true){ $q=Split-Path -Path $q -Parent; if([string]::IsNullOrEmpty($q)){$q='.'}; if(Test-Path -LiteralPath $q){ $d=Get-Item -LiteralPath $q -Force; if($d -isnot [IO.DirectoryInfo]){return $true}; try{ [void]$d.EnumerateFileSystemInfos().GetEnumerator().MoveNext(); return $true }catch{ return $false } }; if($q -eq '.'){return $false} } }",
-  "foreach($t in @($in)){ if($null -ne $t.p){$seen++}; $e=$null; if($t.lit){$r=@(Get-Item -LiteralPath $t.p -Force -ErrorVariable e)}else{$r=@(Get-Item -Path $t.p -Force -ErrorVariable e)}; foreach($x in @($e)){ if($x.FullyQualifiedErrorId -notlike 'PathNotFound*'){$bad++}elseif(-not (Test-Gone $t.p)){$unsure++} }; foreach($i in $r){ $found++; if($i -is [IO.DirectoryInfo]){ if($i.Attributes -band 1024){$links++}else{$stack.Push($i)} }else{ $n++; $bytes+=$i.Length; if($list.Count -lt " + LIST_MAX + "){[void]$list.Add($i.FullName)} } } }",
+  "function Test-Long($p){ try{ $f=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p) }catch{ return $true }; return ($null -eq $f -or $f.Length -ge 248) }",
+  "foreach($t in @($in)){ if($null -ne $t.p){$seen++}; $e=$null; if($t.lit){$r=@(Get-Item -LiteralPath $t.p -Force -ErrorVariable e)}else{$r=@(Get-Item -Path $t.p -Force -ErrorVariable e)}; foreach($x in @($e)){ if($x.FullyQualifiedErrorId -notlike 'PathNotFound*'){$bad++}elseif((Test-Long $t.p) -or -not (Test-Gone $t.p)){$unsure++} }; foreach($i in $r){ $found++; if($i -is [IO.DirectoryInfo]){ if($i.Attributes -band 1024){$links++}else{$stack.Push($i)} }else{ $n++; $bytes+=$i.Length; if($list.Count -lt " + LIST_MAX + "){[void]$list.Add($i.FullName)} } } }",
   "while($stack.Count -gt 0){ $d=$stack.Pop(); try{ foreach($c in $d.EnumerateFileSystemInfos()){ if($c -is [IO.DirectoryInfo]){ if($c.Attributes -band 1024){$links++}else{$stack.Push($c)} }else{ $n++; $bytes+=$c.Length; if($list.Count -lt " + LIST_MAX + "){[void]$list.Add($c.FullName)} } } }catch{$bad++} }",
   "'{0} {1} {2} {3} {4} {5} {6}' -f $n,$bytes,$found,$links,$bad,$seen,$unsure",
   "foreach($p in $list){[Uri]::EscapeDataString($p)}",
