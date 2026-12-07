@@ -917,10 +917,14 @@ const WRAPPERS = new Map([
 ]);
 // Command names that make a line risky when an option Holdpane does not know hides where the command starts.
 const RISKY_NAMES = new Set(["rm", "git", "xargs", "bash", "sh", "zsh", "dash", "powershell", "pwsh", "cmd"]);
-// A word in front of the command that looks like NAME=value or NAME+=value. Bash takes only valid
-// names, env takes any word with `=` (`env A-B=1 rm ...`), so in doubt any such word is read as an
-// assignment and the rest of the line is checked.
-const ASSIGNMENT = /^[^-=][^=]*=/;
+// A word in front of the command that sets a variable. Where it is depends on who reads it: Bash
+// (at the start of a command, and after wrappers like nice or timeout, which run the next word as a
+// program) takes only a valid name, NAME=value or NAME+=value, and runs any other word with `=` as a
+// program (`./x=1/rm`, `C:/a=b/rm.exe`). env, sudo and doas take any word with `=` that is not an
+// option as a variable (`env A-B=1 rm ...`), so right after them the loose rule holds.
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
+const ASSIGNMENT_LOOSE = /^[^-=][^=]*=/;
+const TAKES_ANY_ASSIGNMENT = new Set(["env", "sudo", "doas"]);
 
 /** A wrapper's name as Holdpane compares it: no leading backslash, no folder, no .exe, lower case. */
 function wrapperName(word) {
@@ -937,8 +941,9 @@ function skipWrappers(words) {
   let gitEnv = false;
   let doubt = false;
   const chdir = [];
+  let loose = false; // right after env, sudo or doas: any word with `=` is a variable
   for (let guard = 0; guard < 100 && words.length > 0; guard += 1) {
-    if (ASSIGNMENT.test(words[0])) {
+    if ((loose ? ASSIGNMENT_LOOSE : ASSIGNMENT).test(words[0])) {
       gitEnv = gitEnv || /^GIT_/i.test(words[0]);
       words.shift(); // VAR=value
       continue;
@@ -949,6 +954,7 @@ function skipWrappers(words) {
     }
     const w = WRAPPERS.get(name);
     words.shift();
+    loose = TAKES_ANY_ASSIGNMENT.has(name);
     if (w === null) {
       continue;
     }
@@ -1018,7 +1024,7 @@ function skipWrappers(words) {
       }
     }
   }
-  if (words.length > 0 && (ASSIGNMENT.test(words[0]) || WRAPPERS.has(wrapperName(words[0])))) {
+  if (words.length > 0 && ((loose ? ASSIGNMENT_LOOSE : ASSIGNMENT).test(words[0]) || WRAPPERS.has(wrapperName(words[0])))) {
     doubt = true; // more wrappers than the guard reads: where the command starts is not sure
   }
   return { gitEnv, doubt, chdir };

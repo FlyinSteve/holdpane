@@ -1052,8 +1052,11 @@ test("names: upper case and .exe in command and wrapper names, chroot, setsid, b
     "env 1=2 rm -rf src",
     "nice env A-B=1 rm -rf src",
     "sudo A-B=1 rm -rf src",
-    "A-B=1 rm -rf src",
+    "doas A-B=1 rm -rf src",
+    "env a/b=1 rm -rf src",
+    "env -i A-B=1 C:a=b rm -rf src",
     "FOO+=1 rm -rf src",
+    "FOO=1 BAR+=2 rm -rf src",
     "cmd /c RMDIR /S /Q src",
   ];
   for (const command of held) {
@@ -1068,9 +1071,29 @@ test("names: upper case and .exe in command and wrapper names, chroot, setsid, b
   await callTool(host, "Bash", "chroot sub rm -rf src");
   assert.ok(host.commands.some((argv) => argv.includes("holdpane") && argv.includes("sub") && argv.length === 5), JSON.stringify(host.commands));
   // Harmless commands behind the same names still run.
-  for (const command of ["ENV ls", "FOO+=1 ls", "chroot / ls", "busybox ls", "setsid sleep 1", "make CFLAGS=-O2", "echo a=b rm"]) {
+  for (const command of ["ENV ls", "FOO=1 ls", "FOO+=1 ls", "chroot / ls", "busybox ls", "setsid sleep 1", "make CFLAGS=-O2", "echo a=b rm"]) {
     assert.equal((await outcome("Bash", command)).how, "pass", command);
   }
+});
+
+test("assignments: only a valid name counts at the start of a command and after nice or timeout; a program path with = is the command", async () => {
+  // Bash runs these words as programs (no valid name before the =), so the rm or git in them is the command.
+  const held = [
+    "C:/a=b/rm.exe -rf src",
+    "/opt/x=y/bin/rm -rf src",
+    "./x=1/git reset --hard",
+    "C:a=b/rm.exe -rf src",
+    "nice ./x=1/rm -rf src",
+    "timeout 5 /opt/x=y/bin/rm -rf src",
+    "time C:/a=b/rm.exe -rf src",
+    "FOO=1 ./x=1/rm -rf src",
+  ];
+  for (const command of held) {
+    const r = await outcome("Bash", command, { overrides: { exists: new Set(["src"]) } });
+    assert.equal(r.how, "held", command);
+  }
+  // A word with = that is no valid name, at the start: Bash looks for a program of that name, so nothing behind it runs.
+  assert.equal((await outcome("Bash", "A-B=1 rm -rf src", { overrides: { exists: new Set(["src"]) } })).how, "pass");
 });
 
 test("git scope: Env:\\GIT_DIR (with a backslash or a slash) makes the scope unknown, and no git runs", async () => {
