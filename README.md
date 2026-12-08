@@ -28,11 +28,39 @@ In the desktop app, where `/plugin` does not run: click **+** next to the prompt
 
 To remove it: `claude plugin uninstall holdpane`.
 
+**Turn on updates right away.** Claude Code updates plugins on its own only for Anthropic's marketplaces; for this one (`flyinsteve-mods`) auto-update is off until you turn it on. See [Updating](#updating).
+
 **Try it:** see [Examples](#examples).
 
 **Using the pane:** press `2` to Cancel, or click Proceed (or Tab to it and press Enter). Proceed has no hotkey on purpose, so a typed `1` can never run a command. No answer within the wait time (3 minutes by default, see [Settings](#settings)) refuses the command, and so does interrupting the turn (Esc).
 
 **Where the answer comes from:** In the terminal and in the desktop app Holdpane shows the pane (in a terminal narrower than 144 columns, a band above the prompt instead). A Remote Control session has no screen of its own, and neither has a session whose attached screens place no panes, so there Holdpane asks in Claude Code's own question dialog in the app, with Cancel and Proceed. Only the exact Proceed choice runs the command; any other answer refuses it, typed text such as "yes" or just "Proceed" included. In the tested version (Claude Code 2.1.337), Claude Code's usual permission question comes first in the terminal and in Remote Control, and Holdpane's follows. Without an answer within the wait time the command is refused; the question may stay in the app, and answering it later does nothing (tested: Proceed on such a question deleted nothing). In `claude -p` there is nobody to ask, so the command is refused at once and the refusal says why.
+
+## Updating
+
+Claude Code checks for a new version only when auto-update is on for the marketplace, and it is off by default for every marketplace that is not Anthropic's. To turn it on:
+
+- **In a terminal session:** run `/plugin`, open the **Marketplaces** tab, select `flyinsteve-mods` and turn auto-update on.
+- **In your settings file** (`~/.claude/settings.json`): add `"autoUpdate": true` to the `flyinsteve-mods` entry under `extraKnownMarketplaces`. If the entry is not there yet, add it whole:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "flyinsteve-mods": {
+      "source": { "source": "github", "repo": "FlyinSteve/holdpane" },
+      "autoUpdate": true
+    }
+  }
+}
+```
+
+With auto-update on, Claude Code looks for updates within ten minutes after your first message in a session and shows `Plugin updated: holdpane · Run /reload-plugins to apply`. Run `/reload-plugins`, or the new version loads at the next start.
+
+To update by hand: `claude plugin update holdpane@flyinsteve-mods` in a shell, or **Update now** on the plugin in the **Installed** tab of `/plugin`. `claude plugin list` shows the version you have.
+
+To hear about new versions without opening Claude Code, watch this repository on GitHub with **Watch → Custom → Releases**. From 0.3.5 on, each version gets a [release](https://github.com/FlyinSteve/holdpane/releases) with its notes from the [changelog](CHANGELOG.md).
+
+Holdpane itself never checks for updates: it opens no network connection (see [What it runs and what it sends](#what-it-runs-and-what-it-sends)). Updating is done by Claude Code.
 
 ## Examples
 
@@ -167,6 +195,8 @@ If Holdpane has stopped a command you were glad not to run, a star on GitHub hel
 Gegenüber dem Original (macOS/Linux) funktioniert es mit **Bash und PowerShell unter Windows**: Es findet Git-Bash, `find` und `du` selbst, misst PowerShell-Löschungen nativ (Umlaute, Junctions, `C:\`-Pfade), liest auch mehrzeilige und verschachtelte Befehle und **lehnt einen Befehl ab, wenn der Mod selbst einen Fehler hat**. Die Messung liest nur: Sie führt keine Werkzeuge deines Projekts aus, bevor du geantwortet hast.
 
 Installation im Claude-Code-Terminal: `/plugin install holdpane --marketplace FlyinSteve/holdpane`
+
+Updates: Für diesen Marketplace (`flyinsteve-mods`) ist das automatische Update in Claude Code standardmäßig aus. Einschalten unter `/plugin` → **Marketplaces** → `flyinsteve-mods` → Auto-Update, von Hand aktualisieren mit `claude plugin update holdpane@flyinsteve-mods`. Über neue Versionen informiert dich GitHub, wenn du das Repo mit **Watch → Custom → Releases** beobachtest. Holdpane selbst fragt nie nach Updates; Einzelheiten unter *Updating*.
 
 Es startet nur `git`, `bash`, `find`, `du`, `sleep` und `powershell.exe`, und nur zum Lesen. Es baut keine Netzverbindung auf, hat keine Telemetrie, liest keine Zugangsdaten (nur die Umgebungsvariable `OS`, um Windows zu erkennen) und speichert nichts. Lehnt es einen Befehl ab, bekommt Claude wie bei jedem Tool-Ergebnis einen kurzen Text mit dem Grund und dem, was der Befehl getan hätte. Es ist ein Sicherheitsnetz, kein Berechtigungssystem: Harte Sperren gehören in die Permission-Regeln. Die Grenzen stehen oben unter *Known limits*.
 
