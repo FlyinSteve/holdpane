@@ -158,7 +158,7 @@ The original is a good small example, written for macOS and Linux. This version:
 ## Requirements
 
 - Claude Code with mods support (the original names 2.1.287 or later). Tested with **2.1.337** (0.3.4 with 2.1.310).
-- **Windows:** Git for Windows (it brings `bash`, `find`, `du`, `sleep`) and Windows PowerShell 5.1, which is part of Windows. Tested on Windows 11 with Git 2.55.
+- **Windows:** Git for Windows (it brings `bash`, `find`, `du`, `sleep`) and Windows PowerShell 5.1, which is part of Windows and does the measuring. Tested on Windows 11 with Git 2.55; the PowerShell cases were checked again with PowerShell 7.7 installed.
 - macOS and Linux: the Bash part is the original's and should work as before; this version has not been tested there. The PowerShell part uses `pwsh`.
 - No packages to install, no configuration.
 
@@ -166,7 +166,7 @@ The original is a good small example, written for macOS and Linux. This version:
 
 This is a safety net, not a permission system. It reads the text of a command, it does not run a shell parser, and it cannot see what a script does. Use [permission rules](https://code.claude.com/docs/en/settings) for a hard block.
 
-It has been tested on a real Windows setup, including live sessions with Claude Code, and reviewed twice by an AI reviewer (Claude Opus). That is **not** an independent security audit.
+It has been tested on a real Windows setup, including live sessions with Claude Code. Version 0.3.5 was reviewed by two AI reviewers working independently (Claude and OpenAI Codex), then given an AI security review by both, and the fixes were checked again. That is **not** an independent security audit.
 
 Known limits:
 
